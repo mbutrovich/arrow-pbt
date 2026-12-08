@@ -46,6 +46,7 @@ pub const EXPECTED: &[&str] = &[
     "list view gap in the child",
     "FixedSizeList or FixedSizeBinary of width 0",
     "struct with no fields",
+    "union with no fields",
     "struct child valid under a null parent row",
     "union with non-default type ids",
     "union of several fields whose rows all have one type id",
@@ -279,6 +280,9 @@ pub fn features(a: &dyn Array, out: &mut BTreeSet<&'static str>) {
         }
         DataType::Union(fs, mode) => {
             let u = a.as_union();
+            if fs.is_empty() {
+                out.insert("union with no fields");
+            }
             if fs.iter().enumerate().any(|(i, (id, _))| id as usize != i) {
                 out.insert("union with non-default type ids");
             }
@@ -334,12 +338,17 @@ pub fn features(a: &dyn Array, out: &mut BTreeSet<&'static str>) {
                 out.insert("dictionary with unsigned keys");
             }
             let d = a.as_any_dictionary();
-            let keys = d.normalized_keys();
             let values = d.values();
-            let referenced: HashSet<usize> = (0..n)
-                .filter(|&i| d.keys().is_valid(i))
-                .map(|i| keys[i])
-                .collect();
+            // `normalized_keys` panics on empty values, whose keys are all null
+            let referenced: HashSet<usize> = if values.is_empty() {
+                HashSet::new()
+            } else {
+                let keys = d.normalized_keys();
+                (0..n)
+                    .filter(|&i| d.keys().is_valid(i))
+                    .map(|i| keys[i])
+                    .collect()
+            };
             if referenced.len() < values.len() {
                 out.insert("dictionary with unused values");
             }

@@ -13,6 +13,7 @@ use arrow_pbt::generator::{
     pooled_batch, rows, schemas, seed, value_pool,
 };
 use arrow_pbt::run::check;
+use arrow_pbt::types::is_empty_union;
 use arrow_pbt::val::{Val, check_rows};
 use arrow_schema::{
     ArrowError, DataType, Field, FieldRef, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit,
@@ -30,7 +31,7 @@ fn can_be_non_nullable(dt: &DataType) -> bool {
         DataType::Null => false,
         DataType::Union(fs, _) => fs.iter().all(|(_, f)| can_be_non_nullable(f.data_type())),
         DataType::RunEndEncoded(_, v) => can_be_non_nullable(v.data_type()),
-        DataType::Dictionary(_, v) => can_be_non_nullable(v),
+        DataType::Dictionary(_, v) => !is_empty_union(v) && can_be_non_nullable(v),
         _ => true,
     }
 }

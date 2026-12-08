@@ -33,7 +33,7 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::props::leaf_cmp;
-use crate::types::any_type;
+use crate::types::{self, any_type};
 use crate::val::Val;
 use arrow_array::Int16Array;
 use arrow_array::LargeBinaryArray;
@@ -128,6 +128,24 @@ fn child(t: BoxedStrategy<GeneratorType>) -> BoxedStrategy<GeneratorType> {
     prop_oneof![3 => t.clone(), 1 => t.prop_map(not_null)].boxed()
 }
 
+/// Whether `t` has a valid row. A union with no fields has none, and neither
+/// does a struct with such a field, or a fixed-size list of size above 0 or
+/// a run-end encoded array over one. `ty` puts a union with no fields only
+/// where the parent's rows need no child rows: below a list or a map, whose
+/// rows are then empty, a fixed-size list of size 0, or a dictionary, whose
+/// keys are then all null
+fn inhabited(t: &GeneratorType) -> bool {
+    match t {
+        GeneratorType::Union(cs, ..) => cs.iter().any(inhabited),
+        GeneratorType::Struct(fs) => fs.iter().all(inhabited),
+        GeneratorType::Fsl(c, n) => *n == 0 || inhabited(c),
+        GeneratorType::Ree(_, v) => inhabited(v),
+        GeneratorType::NotNull(t) => inhabited(t),
+        GeneratorType::Exact(e) => inhabited(&e.built_as),
+        _ => true,
+    }
+}
+
 impl GeneratorType {
     /// The Arrow type of arrays built from this type
     ///
@@ -184,8 +202,9 @@ impl GeneratorType {
 /// # Errors
 ///
 /// A type the generator cannot build, such as `Float16`, a type arrow-rs
-/// rejects, such as `Time32(Microsecond)`, or a non-nullable field of type
-/// `Null`, which has no valid rows
+/// rejects, such as `Time32(Microsecond)`, a non-nullable field of type
+/// `Null`, which has no valid rows, or a union with no fields at the top
+/// level, which has no rows at all
 ///
 /// # Example
 ///
@@ -212,6 +231,7 @@ impl TryFrom<&DataType> for GeneratorType {
     type Error = String;
 
     fn try_from(dt: &DataType) -> Result<Self, String> {
+        top_level(dt)?;
         Ok(exact(convert(dt)?, dt))
     }
 }
@@ -254,7 +274,19 @@ impl TryFrom<&Field> for GeneratorType {
     type Error = String;
 
     fn try_from(f: &Field) -> Result<Self, String> {
+        top_level(f.data_type())?;
         Ok(exact(from_field(f)?, f.data_type()))
+    }
+}
+
+/// A union with no fields has no rows, so only an empty array holds one. The
+/// generator builds one only below a parent whose rows need no child rows
+fn top_level(dt: &DataType) -> Result<(), String> {
+    match dt {
+        DataType::Union(fs, _) if fs.is_empty() => {
+            Err("a union with no fields, which only an empty array holds".to_string())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -303,7 +335,7 @@ fn convert(dt: &DataType) -> Result<GeneratorType, String> {
         DataType::Struct(fs) => {
             GeneratorType::Struct(fs.iter().map(|f| from_field(f)).collect::<Result<_, _>>()?)
         }
-        DataType::Union(fs, mode) if !fs.is_empty() => GeneratorType::Union(
+        DataType::Union(fs, mode) => GeneratorType::Union(
             fs.iter()
                 .map(|(_, f)| from_field(f))
                 .collect::<Result<_, _>>()?,
@@ -379,6 +411,9 @@ fn without_nulls(t: GeneratorType) -> Result<GeneratorType, String> {
             ids,
         ),
         GeneratorType::Ree(r, v) => GeneratorType::Ree(r, Box::new(without_nulls(*v)?)),
+        GeneratorType::Dict(_, v) if !inhabited(&v) => {
+            return Err("a non-nullable dictionary of a type with no rows".to_string());
+        }
         GeneratorType::Dict(k, v) => GeneratorType::Dict(k, Box::new(without_nulls(*v)?)),
         t => t,
     };
@@ -812,6 +847,12 @@ pub(crate) fn ty(depth: u32) -> BoxedStrategy<GeneratorType> {
         return leaf();
     }
     let sub = move || child(ty(depth + 1));
+    let empty_union = || {
+        prop_oneof![Just(UnionMode::Sparse), Just(UnionMode::Dense)]
+            .prop_map(|mode| GeneratorType::Union(vec![], mode, vec![]))
+    };
+    // A child that may be a union with no fields, one time in twenty
+    let sub_or_empty = move || prop_oneof![19 => sub(), 1 => empty_union()];
     // Any type but a dictionary, which Schema.fbs cannot express as the
     // values of another, since a field has one `DictionaryEncoding`
     let dict_value = move || {
@@ -822,15 +863,19 @@ pub(crate) fn ty(depth: u32) -> BoxedStrategy<GeneratorType> {
     };
     prop_oneof![
         10 => leaf(),
-        2 => sub().prop_map(|c| GeneratorType::List(Box::new(c))),
-        1 => sub().prop_map(|c| GeneratorType::LargeList(Box::new(c))),
-        2 => sub().prop_map(|c| GeneratorType::ListView(Box::new(c))),
-        1 => sub().prop_map(|c| GeneratorType::LargeListView(Box::new(c))),
-        2 => (sub(), prop_oneof![1 => Just(0), 2 => 1..=3i32]).prop_map(|(c, n)| GeneratorType::Fsl(Box::new(c), n)),
+        2 => sub_or_empty().prop_map(|c| GeneratorType::List(Box::new(c))),
+        1 => sub_or_empty().prop_map(|c| GeneratorType::LargeList(Box::new(c))),
+        2 => sub_or_empty().prop_map(|c| GeneratorType::ListView(Box::new(c))),
+        1 => sub_or_empty().prop_map(|c| GeneratorType::LargeListView(Box::new(c))),
+        2 => (sub_or_empty(), prop_oneof![1 => Just(0), 2 => 1..=3i32])
+            .prop_map(|(c, n)| {
+                let n = if !inhabited(&c) { 0 } else { n };
+                GeneratorType::Fsl(Box::new(c), n)
+            }),
         // Zero fields is a degenerate shape with its own bugs
         3 => vec(sub(), 0..=3).prop_map(GeneratorType::Struct),
-        2 => (map_key(), sub(), any::<bool>()).prop_map(|(k, v, sorted)| GeneratorType::Map(Box::new(k), Box::new(v), sorted)),
-        2 => (select(KEY_TYPES.to_vec()), dict_value()).prop_map(|(k, v)| GeneratorType::Dict(k, Box::new(v))),
+        2 => (map_key(), sub_or_empty(), any::<bool>()).prop_map(|(k, v, sorted)| GeneratorType::Map(Box::new(k), Box::new(v), sorted)),
+        2 => (select(KEY_TYPES.to_vec()), prop_oneof![19 => dict_value(), 1 => empty_union()]).prop_map(|(k, v)| GeneratorType::Dict(k, Box::new(v))),
         2 => (select(vec![DataType::Int16, DataType::Int32, DataType::Int64]), sub())
             .prop_map(|(r, v)| GeneratorType::Ree(r, Box::new(v))),
         2 => (vec(sub(), 1..=3), prop_oneof![Just(UnionMode::Sparse), Just(UnionMode::Dense)], any::<bool>())
@@ -1427,8 +1472,18 @@ pub(crate) fn value(t: &GeneratorType) -> BoxedStrategy<Val> {
         GeneratorType::List(c)
         | GeneratorType::LargeList(c)
         | GeneratorType::ListView(c)
+        | GeneratorType::LargeListView(c)
+        | GeneratorType::Fsl(c, _)
+            if !inhabited(&c) =>
+        {
+            Just(Val::List(vec![])).boxed()
+        }
+        GeneratorType::List(c)
+        | GeneratorType::LargeList(c)
+        | GeneratorType::ListView(c)
         | GeneratorType::LargeListView(c) => vec(val(&c), 0..=4).prop_map(Val::List).boxed(),
         GeneratorType::Fsl(c, n) => vec(val(&c), n as usize).prop_map(Val::List).boxed(),
+        GeneratorType::Map(_, v, _) if !inhabited(&v) => Just(Val::List(vec![])).boxed(),
         // Unique keys, which the spec leaves to the application, sorted when
         // the type says so
         GeneratorType::Map(k, v, sorted) => {
@@ -1457,6 +1512,8 @@ pub(crate) fn value(t: &GeneratorType) -> BoxedStrategy<Val> {
             let fields: Vec<_> = fs.iter().map(val).collect();
             fields.prop_map(Val::Struct).boxed()
         }
+        // Every key is null
+        GeneratorType::Dict(_, v) if !inhabited(&v) => Just(Val::Null).boxed(),
         GeneratorType::Dict(_, v) => pooled(&v),
         GeneratorType::Ree(_, v) => pooled(&v),
         GeneratorType::Union(cs, _, ids) => {
@@ -1822,8 +1879,13 @@ pub fn schemas() -> BoxedStrategy<SchemaRef> {
                 .iter()
                 .enumerate()
                 .map(|(i, (t, nullable))| {
-                    let nullable = *nullable || any_type(&t.data_type(), &DataType::is_null);
-                    Field::new(format!("c{i}"), t.data_type(), nullable)
+                    let dt = t.data_type();
+                    // A field the generator cannot build without nulls, such
+                    // as a dictionary of a union with no fields, stays nullable
+                    let nullable = *nullable
+                        || any_type(&dt, &DataType::is_null)
+                        || GeneratorType::try_from(&Field::new("c", dt.clone(), false)).is_err();
+                    Field::new(format!("c{i}"), dt, nullable)
                 })
                 .collect();
             Arc::new(Schema::new(fields))
@@ -2497,15 +2559,17 @@ impl Layout {
             | GeneratorType::LargeList(c)
             | GeneratorType::ListView(c)
             | GeneratorType::LargeListView(c) => {
-                let k = self.range(0, 3);
+                let k = if !inhabited(c) { 0 } else { self.range(0, 3) };
                 Val::List((0..k).map(|_| self.garbage(c)).collect())
             }
             GeneratorType::Fsl(c, n) => Val::List((0..*n).map(|_| self.garbage(c)).collect()),
+            GeneratorType::Map(_, v, _) if !inhabited(v) => Val::List(vec![]),
             // One entry, so a null map row can cover a non-empty range
             GeneratorType::Map(k, v, _) => {
                 Val::List(vec![Val::Struct(vec![self.garbage(k), self.garbage(v)])])
             }
             GeneratorType::Struct(fs) => Val::Struct(fs.iter().map(|f| self.garbage(f)).collect()),
+            GeneratorType::Dict(_, v) if !inhabited(v) => Val::Null,
             GeneratorType::Dict(_, v) | GeneratorType::Ree(_, v) => {
                 let p = pool(v);
                 let x = p[r.random_range(0..p.len())].clone();
@@ -2542,10 +2606,15 @@ pub(crate) fn default_val(t: &GeneratorType) -> Val {
         GeneratorType::List(c)
         | GeneratorType::LargeList(c)
         | GeneratorType::ListView(c)
-        | GeneratorType::LargeListView(c) => Val::List(vec![default_val(c)]),
+        | GeneratorType::LargeListView(c) => Val::List(if !inhabited(c) {
+            vec![]
+        } else {
+            vec![default_val(c)]
+        }),
         GeneratorType::Fsl(c, n) => Val::List((0..*n).map(|_| default_val(c)).collect()),
         GeneratorType::Map(..) => Val::List(vec![]),
         GeneratorType::Struct(fs) => Val::Struct(fs.iter().map(default_val).collect()),
+        GeneratorType::Dict(_, v) if !inhabited(v) => Val::Null,
         GeneratorType::Dict(_, v) | GeneratorType::Ree(_, v) => default_val(v),
         GeneratorType::Union(cs, _, ids) => Val::Union(ids[0], Box::new(default_val(&cs[0]))),
     }
@@ -2569,6 +2638,11 @@ pub fn build(t: &GeneratorType, rows: &[Val], seed: u64) -> ArrayRef {
 /// How many arrays `misalign_by_8` produced, for the coverage report
 #[doc(hidden)]
 pub static MISALIGNED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many arrays skipped FFI slicing because of a known FFI bug, for the
+/// coverage report
+#[doc(hidden)]
+pub static FFI_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 /// `data` with its values buffer moved to an address that is 8-byte but not
 /// 16-byte aligned, built without the alignment check a foreign producer never
@@ -2607,15 +2681,24 @@ fn build_node(t: &GeneratorType, rows: &[Val], l: &mut Layout) -> ArrayRef {
     if let GeneratorType::Exact(e) = t {
         return retype(&build_node(&e.built_as, rows, l), &e.dt);
     }
-    // Sometimes build a longer array and slice it, at a byte or word boundary
-    if l.chance(0.3) {
+    // Sometimes build a longer array and slice it, at a byte or word boundary.
+    // A union with no fields has no rows to pad with
+    if inhabited(t) && l.chance(0.3) {
         let pre = l.pick(&[1usize, 2, 3, 7, 8, 9, 63, 64, 65]);
         let post = l.pick(&[0usize, 1, 5, 64]);
         let mut all: Vec<Val> = (0..pre).map(|_| l.garbage(t)).collect();
         all.extend_from_slice(rows);
         all.extend((0..post).map(|_| l.garbage(t)));
         let padded = build_plain(t, &all, l);
-        let mode = l.pick(&[Slicing::Array, Slicing::Data, Slicing::Ffi, Slicing::Parent]);
+        let mut mode = l.pick(&[Slicing::Array, Slicing::Data, Slicing::Ffi, Slicing::Parent]);
+        // Known: arrow-rs's FFI import rejects the format string `+us:` or
+        // `+ud:` of a union with no fields, which its export writes, so such
+        // arrays are sliced without FFI and counted. Found by this harness
+        // on main at 957bfbb2be (apache/arrow-rs#12606)
+        if matches!(mode, Slicing::Ffi) && any_type(&t.data_type(), &types::is_empty_union) {
+            FFI_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            mode = Slicing::Array;
+        }
         let n = rows.len();
         return match mode {
             Slicing::Array => padded.slice(pre, n),
@@ -3029,7 +3112,7 @@ fn build_plain(t: &GeneratorType, rows: &[Val], l: &mut Layout) -> ArrayRef {
 /// its own. The C data interface gives every array, children included, a
 /// logical offset into its buffers (CDataInterface.rst lines 456-464)
 fn child_node(c: &GeneratorType, rows: &[Val], l: &mut Layout) -> ArrayRef {
-    if !l.chance(0.2) {
+    if !inhabited(c) || !l.chance(0.2) {
         return build_node(c, rows, l);
     }
     let pad = l.range(1, 3);
@@ -3074,7 +3157,7 @@ fn build_list_view(c: &GeneratorType, rows: &[Val], l: &mut Layout, large: bool)
             sizes[i] = xs.len() as i32;
             continue;
         }
-        if l.chance(0.3) {
+        if inhabited(c) && l.chance(0.3) {
             flat.push(l.garbage(c));
         }
         offsets[i] = flat.len() as i32;
@@ -3135,15 +3218,18 @@ fn build_dict(k: &DataType, v: &GeneratorType, rows: &[Val], l: &mut Layout) -> 
         });
         keys.push(Some(k as i32));
     }
-    // Unused values, up to the key type's capacity
-    let extra = l
-        .pick(&[0usize, 1, 5, cap])
-        .min(cap.saturating_sub(values.len()));
-    for _ in 0..extra {
-        values.push(l.garbage(v));
-    }
-    if values.is_empty() {
-        values.push(default_val(v));
+    // Unused values, up to the key type's capacity. A union with no fields
+    // has none, so its dictionary's values stay empty
+    if inhabited(v) {
+        let extra = l
+            .pick(&[0usize, 1, 5, cap])
+            .min(cap.saturating_sub(values.len()));
+        for _ in 0..extra {
+            values.push(l.garbage(v));
+        }
+        if values.is_empty() {
+            values.push(default_val(v));
+        }
     }
     let values = build_node(v, &values, l);
     macro_rules! dict {

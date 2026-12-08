@@ -642,8 +642,9 @@ fn table(
 /// // A join agrees with itself on every case
 /// assert!(check_join_agreement(&case, &hash_join, &hash_join).is_ok());
 /// // A test runs this through `arrow_pbt::run::check`, with its known-bug
-/// // filters, since other columns of any types reach open arrow-rs bugs
-/// let _ = check_join_agreement(&case, &hash_join, &nested_loop_join);
+/// // filters, since other columns of any types reach open bugs, some of
+/// // which panic
+/// let _ = arrow_pbt::run::caught(|| check_join_agreement(&case, &hash_join, &nested_loop_join));
 /// ```
 pub fn check_join_agreement(
     case: &JoinCase,

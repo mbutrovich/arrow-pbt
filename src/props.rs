@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int32Array, RecordBatch, make_array, new_null_array,
 };
-use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, UnionMode};
 use proptest::test_runner::TestCaseError;
 
 use crate::run::{caught, panic_message};
@@ -112,7 +112,18 @@ pub fn round_trip_ipc((a, offset, len): (ArrayRef, usize, usize)) -> R {
 pub fn round_trip_ffi((a, offset, len): (ArrayRef, usize, usize)) -> R {
     check_in(a.as_ref())?;
     let s = a.slice(offset, len);
-    let back = ffi_round_trip(&s).map_err(fail)?;
+    let back = ffi_round_trip(&s).map_err(|e| {
+        // Known: the import rejects the format string of a union with no
+        // fields, which the export writes. Found by this harness on main at
+        // 957bfbb2be (apache/arrow-rs#12606)
+        if e.contains("The Union type requires an integer type id")
+            && any_type(s.data_type(), &is_empty_union)
+        {
+            known("known: FFI import rejects a union with no fields (apache/arrow-rs#12606)")
+        } else {
+            fail(e)
+        }
+    })?;
     check_rows(&back, s.data_type(), &vals(s.as_ref()))
 }
 
@@ -629,9 +640,67 @@ fn known_take_null_under_parent(r: R, inputs: &[ArrayRef]) -> R {
     }
 }
 
+/// Known: `take` with null indices on an empty sparse union fills each
+/// child that does not hold the null with `new_null_array` minus its
+/// top-level null buffer (apache/arrow-rs#12602). A dictionary child then
+/// fails its key bounds check, and a struct or fixed-size list child keeps
+/// nulls in a field that cannot hold one. Found by this harness on main at
+/// 957bfbb2be, on a struct child with a non-nullable `Int16` field
+fn known_sparse_union_placeholder(r: R, inputs: &[ArrayRef]) -> R {
+    let placeholder_fails = |d: &DataType| {
+        matches!(d, DataType::Union(fs, UnionMode::Sparse) if fs.iter().any(|(_, f)| matches!(
+            f.data_type(),
+            DataType::Dictionary(..)
+                | DataType::Struct(_)
+                | DataType::FixedSizeList(..)
+                | DataType::RunEndEncoded(..)
+        )))
+    };
+    match r {
+        Err(TestCaseError::Fail(m))
+            if (m
+                .to_string()
+                .contains("contains nulls not present in parent")
+                || m.to_string()
+                    .contains("out of bounds: 0 (should be in [0, -1])"))
+                && inputs
+                    .iter()
+                    .any(|a| any_type(a.data_type(), &placeholder_fails)) =>
+        {
+            Err(known(
+                "known: take on an empty sparse union builds invalid placeholder children (apache/arrow-rs#12602)",
+            ))
+        }
+        r => r,
+    }
+}
+
+/// Known: the row format decodes a fixed-size list by first encoding one
+/// null element with `new_null_array`, which panics for a union with no
+/// fields, so `convert_rows` panics on a fixed-size list of size 0 over one.
+/// Found by this harness on main at 957bfbb2be (apache/arrow-rs#12605)
+pub fn known_row_empty_union(r: R, types: &[&DataType]) -> R {
+    let empty_fsl = |d: &DataType| matches!(d, DataType::FixedSizeList(f, 0) if any_type(f.data_type(), &is_empty_union));
+    match r {
+        Err(TestCaseError::Fail(m))
+            if m.to_string()
+                .contains("cannot construct null data from an empty union")
+                && types.iter().any(|t| any_type(t, &empty_fsl)) =>
+        {
+            Err(known(
+                "known: the row format panics decoding a fixed-size list of a union with no fields (apache/arrow-rs#12605)",
+            ))
+        }
+        r => r,
+    }
+}
+
 pub(crate) fn with_known<T: Inputs>(property: fn(T) -> R, input: T) -> R {
     let inputs = input.arrays();
-    known_take_null_under_parent(ree_values_nullable(caught(|| property(input))), &inputs)
+    let r = known_take_null_under_parent(ree_values_nullable(caught(|| property(input))), &inputs);
+    let r = known_sparse_union_placeholder(r, &inputs);
+    let types: Vec<&DataType> = inputs.iter().map(|a| a.data_type()).collect();
+    known_row_empty_union(r, &types)
 }
 
 // ---------------------------------------------------------------- laws
@@ -1066,7 +1135,7 @@ pub fn sort_prop((a, descending, nulls_first, limit): (ArrayRef, bool, bool, Opt
 use crate::inventory::Inputs;
 use crate::known::{known, ree_values_nullable};
 use crate::spec::check;
-use crate::types::{any_type, has_unmerged_dict};
+use crate::types::{any_type, has_unmerged_dict, is_empty_union};
 use arrow_array::Datum;
 use arrow_array::Scalar;
 use arrow_array::ffi::from_ffi;

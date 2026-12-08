@@ -77,6 +77,20 @@ pub fn has_unmerged_dict(dt: &DataType) -> bool {
     })
 }
 
+/// A union with no fields
+///
+/// # Example
+///
+/// ```
+/// use arrow_pbt::types::is_empty_union;
+/// use arrow_schema::{DataType, UnionFields, UnionMode};
+/// assert!(is_empty_union(&DataType::Union(UnionFields::empty(), UnionMode::Dense)));
+/// assert!(!is_empty_union(&DataType::Int32));
+/// ```
+pub fn is_empty_union(dt: &DataType) -> bool {
+    matches!(dt, DataType::Union(fs, _) if fs.is_empty())
+}
+
 /// A union in sparse mode
 ///
 /// # Example

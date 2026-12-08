@@ -20,7 +20,7 @@ use arrow_array::{Array, ArrayRef};
 use arrow_pbt::generator::GeneratedBatch;
 use arrow_pbt::known::{known, ree_values_nullable};
 use arrow_pbt::run::{caught, check, run};
-use arrow_pbt::types::has_unmerged_dict;
+use arrow_pbt::types::{any_type, has_unmerged_dict, is_empty_union};
 use arrow_pbt_datafusion::{
     JoinCase, JoinPlan, check_join_agreement, check_join_config, check_join_fetch,
     check_join_order, check_join_split, hash_join, joins, nested_loop_join, sort_merge_join,
@@ -82,10 +82,39 @@ fn filtered(
     case: &JoinCase,
     law: impl FnOnce() -> Result<(), TestCaseError>,
 ) -> Result<(), TestCaseError> {
-    coalescer_panic(unmerged_dict_overflow(
+    empty_union_scalar(
         case,
-        null_padding(ree_values_nullable(caught(law))),
-    ))
+        coalescer_panic(unmerged_dict_overflow(
+            case,
+            null_padding(ree_values_nullable(caught(law))),
+        )),
+    )
+}
+
+/// Known: `ScalarValue::to_array_of_size` builds a null dictionary scalar as
+/// null keys over a one-element values array, which `new_null_array` cannot
+/// build for a union with no fields, so it panics. The nested loop join pads
+/// unmatched rows that way. Found by the agreement law on DataFusion `main` at
+/// 2daebf9319, on `Dictionary(Int16, Union(Sparse))` (apache/datafusion#28161)
+fn empty_union_scalar(case: &JoinCase, r: Result<(), TestCaseError>) -> Result<(), TestCaseError> {
+    let dict_of_empty_union =
+        |d: &DataType| matches!(d, DataType::Dictionary(_, v) if is_empty_union(v));
+    let has = [&case.left_schema, &case.right_schema]
+        .iter()
+        .flat_map(|s| s.fields().iter())
+        .any(|f| any_type(f.data_type(), &dict_of_empty_union));
+    match &r {
+        Err(TestCaseError::Fail(m))
+            if has
+                && m.message()
+                    .contains("cannot construct null data from an empty union") =>
+        {
+            Err(known(
+                "known: ScalarValue::to_array_of_size panics on a null dictionary of a union with no fields (apache/datafusion#28161)",
+            ))
+        }
+        _ => r,
+    }
 }
 
 /// Known: the sort-merge join calls `expect` on its coalescers' `push_batch`

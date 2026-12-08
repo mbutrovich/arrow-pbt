@@ -136,6 +136,10 @@ fn coverage_run(seed: u64, n: usize) {
         "  {} arrays had a values buffer 8-byte but not 16-byte aligned before FFI import",
         generator::MISALIGNED.load(Ordering::Relaxed)
     );
+    println!(
+        "  {} arrays were sliced without FFI, because they hold a union with no fields (apache/arrow-rs#12606)",
+        generator::FFI_FALLBACKS.load(Ordering::Relaxed)
+    );
     let numeric = generator::array_of(generator::numeric_types());
     let mut counts = BTreeMap::new();
     for _ in 0..n {

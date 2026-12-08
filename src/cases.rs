@@ -181,9 +181,13 @@ pub fn union_extract() -> BoxedStrategy<(ArrayRef, i8, bool)> {
             let fields = cs.iter().enumerate().map(|(i, (t, nullable))| {
                 let name = format!("u{}", if repeat { i / 2 } else { i });
                 // A Null array is all null, so a field with one inside must
-                // be nullable
-                let nullable = *nullable || any_type(&t.data_type(), &DataType::is_null);
-                Field::new(name, t.data_type(), nullable)
+                // be nullable, as must one the generator cannot build
+                // without nulls, such as a dictionary of a union with no fields
+                let dt = t.data_type();
+                let nullable = *nullable
+                    || any_type(&dt, &DataType::is_null)
+                    || GeneratorType::try_from(&Field::new(&name, dt.clone(), false)).is_err();
+                Field::new(name, dt, nullable)
             });
             let dt = DataType::Union(UnionFields::try_new(ids.clone(), fields).unwrap(), mode);
             (GeneratorType::try_from(&dt).unwrap(), ids)

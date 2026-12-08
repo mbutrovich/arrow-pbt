@@ -4,7 +4,7 @@
 
 Property-based tests for [arrow-rs](https://github.com/apache/arrow-rs) and the projects built on it. One generator produces valid Arrow arrays of every type except Float16, in the physical layouts that [What the generator varies](docs/design.md#what-the-generator-varies) lists. An independent oracle reads any array into plain values. Short properties check the compute kernels against both. A failing case shrinks to a small input and reports the seed that reproduces it.
 
-The properties and the generator's tests have found 52 bugs: 41 in arrow-rs `main`, one in atoi, which arrow-cast uses to parse integers, and ten in DataFusion `main`. Each was reported with a reproduction or linked to an existing issue. 35 of the 52 are fixed. [docs/known-bugs.md](docs/known-bugs.md) lists them.
+The properties and the generator's tests have found 56 bugs: 44 in arrow-rs `main`, one in atoi, which arrow-cast uses to parse integers, and 11 in DataFusion `main`. Each was reported with a reproduction or linked to an existing issue. 35 of the 56 are fixed. [docs/known-bugs.md](docs/known-bugs.md) lists them.
 
 arrow-pbt is an independent project. It is not part of Apache Arrow, and the Apache Software Foundation does not endorse it.
 
