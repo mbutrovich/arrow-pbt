@@ -10,6 +10,7 @@ use proptest::test_runner::TestCaseError;
 use crate::known::known;
 use crate::props::R;
 use crate::props::{can_hold_null, check_in, fail, guarded, kernel_err};
+use crate::types::any_type;
 use crate::val::check_rows;
 use crate::val::{Val, vals};
 
@@ -140,12 +141,13 @@ pub fn merge_n_prop((arrays, indices): (Vec<ArrayRef>, Vec<Option<usize>>)) -> R
             ))),
         };
         // Known: `MutableArrayData` extends a run-end encoded array with a
-        // null value whatever its values field allows. Unions return an
-        // error. Found by this harness on main at 01a991765
-        // (apache/arrow-rs#11835)
+        // null value whatever its values field allows, also as the child a
+        // union extends with nulls. A union without one returns an error.
+        // Found by this harness on main at 01a991765, and below a dense union
+        // on main at 957bfbb2be (apache/arrow-rs#11835)
         if let Err(TestCaseError::Fail(m)) = &r
             && m.to_string().contains("which cannot hold one")
-            && matches!(dt, DataType::RunEndEncoded(..))
+            && any_type(dt, &|d| matches!(d, DataType::RunEndEncoded(..)))
         {
             return Err(known(
                 "known: merge_n puts nulls in fields that cannot hold one (apache/arrow-rs#11835)",
