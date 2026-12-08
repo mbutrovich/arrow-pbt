@@ -228,7 +228,12 @@ pub fn row_format((cols, opts, split): SortCase) -> R {
         .iter()
         .zip(&opts)
         .map(|(t, o)| SortField::new_with_options(t.clone(), *o))
-        .collect();
+        .collect::<Vec<_>>();
+    if !RowConverter::supports_fields(&fields) {
+        return Err(TestCaseError::reject(
+            "unsupported: a type the row format does not encode",
+        ));
+    }
     let conv = RowConverter::new(fields).map_err(|e| fail(format!("RowConverter::new: {e}")))?;
     // Rows from two separate conversions of a split, compared across
     let k = split.unwrap_or(n / 2).min(n);

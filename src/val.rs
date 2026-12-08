@@ -240,7 +240,7 @@ pub fn check_rows(out: &dyn Array, dt: &DataType, expected: &[Val]) -> Result<()
 /// union row whose child is null as `Union(id, Null)`
 fn same_row(got: &Val, expected: &Val) -> bool {
     match (got, expected) {
-        (Val::Null, Val::Union(_, c)) => **c == Val::Null,
+        (Val::Null, Val::Union(_, c)) => same_row(got, c),
         (Val::Union(a, x), Val::Union(b, y)) => a == b && same_row(x, y),
         (Val::List(xs), Val::List(ys)) | (Val::Struct(xs), Val::Struct(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_row(x, y))

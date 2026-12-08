@@ -44,18 +44,37 @@ pub fn is_view(dt: &DataType) -> bool {
     matches!(dt, DataType::Utf8View | DataType::BinaryView)
 }
 
-/// A dictionary of `Utf8View` or `BinaryView` values
+/// Whether `dt` holds a dictionary that `concat` and `interleave` combine
+/// without merging its values: one whose values are not primitive, `Utf8`,
+/// `LargeUtf8`, `Binary` or `LargeBinary`, which `should_merge_dictionary_values`
+/// in arrow-select merges, or any dictionary below a union, whose children
+/// `MutableArrayData` concatenates
 ///
 /// # Example
 ///
 /// ```
-/// use arrow_pbt::types::is_view_dict;
-/// use arrow_schema::DataType;
-/// let t = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8View));
-/// assert!(is_view_dict(&t));
+/// use arrow_pbt::types::has_unmerged_dict;
+/// use arrow_schema::{DataType, Field, UnionFields, UnionMode};
+/// let dict = |v| DataType::Dictionary(Box::new(DataType::Int8), Box::new(v));
+/// assert!(has_unmerged_dict(&dict(DataType::Utf8View)));
+/// assert!(!has_unmerged_dict(&dict(DataType::Utf8)));
+/// let fields = UnionFields::try_new([0], [Field::new("a", dict(DataType::Utf8), true)]).unwrap();
+/// assert!(has_unmerged_dict(&DataType::Union(fields, UnionMode::Sparse)));
 /// ```
-pub fn is_view_dict(dt: &DataType) -> bool {
-    matches!(dt, DataType::Dictionary(_, v) if is_view(v))
+pub fn has_unmerged_dict(dt: &DataType) -> bool {
+    let merged = |v: &DataType| {
+        v.is_primitive()
+            || matches!(
+                v,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
+            )
+    };
+    let is_dict = |d: &DataType| matches!(d, DataType::Dictionary(..));
+    any_type(dt, &|d| match d {
+        DataType::Dictionary(_, v) => !merged(v),
+        DataType::Union(fs, _) => fs.iter().any(|(_, f)| any_type(f.data_type(), &is_dict)),
+        _ => false,
+    })
 }
 
 /// A union in sparse mode

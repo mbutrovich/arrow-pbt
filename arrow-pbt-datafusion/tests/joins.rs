@@ -20,7 +20,7 @@ use arrow_array::{Array, ArrayRef};
 use arrow_pbt::generator::GeneratedBatch;
 use arrow_pbt::known::{known, ree_values_nullable};
 use arrow_pbt::run::{caught, check, run};
-use arrow_pbt::types::{any_type, is_view_dict};
+use arrow_pbt::types::has_unmerged_dict;
 use arrow_pbt_datafusion::{
     JoinCase, JoinPlan, check_join_agreement, check_join_config, check_join_fetch,
     check_join_order, check_join_split, hash_join, joins, nested_loop_join, sort_merge_join,
@@ -82,7 +82,7 @@ fn filtered(
     case: &JoinCase,
     law: impl FnOnce() -> Result<(), TestCaseError>,
 ) -> Result<(), TestCaseError> {
-    coalescer_panic(view_dict_overflow(
+    coalescer_panic(unmerged_dict_overflow(
         case,
         null_padding(ree_values_nullable(caught(law))),
     ))
@@ -110,25 +110,28 @@ fn coalescer_panic(r: Result<(), TestCaseError>) -> Result<(), TestCaseError> {
     }
 }
 
-/// Known: `concat` and `interleave` do not merge dictionaries of views, so
-/// combining batches overflows the key type even when the values they use
-/// fit (apache/arrow-rs#10925). A hash join concatenates its build side, and
+/// Known: `concat` and `interleave` do not merge some dictionaries, such as
+/// dictionaries of views, so combining batches overflows the key type even
+/// when the values they use fit (apache/arrow-rs#10925). A hash join concatenates its build side, and
 /// the nested loop join combines batches differently, so one join fails.
 /// Found by the agreement law on DataFusion `main` at e2dc8b048b, on a
 /// `FixedSizeList` of `Dictionary(Int8, Utf8View)`
-fn view_dict_overflow(case: &JoinCase, r: Result<(), TestCaseError>) -> Result<(), TestCaseError> {
-    let views = [&case.left_schema, &case.right_schema]
+fn unmerged_dict_overflow(
+    case: &JoinCase,
+    r: Result<(), TestCaseError>,
+) -> Result<(), TestCaseError> {
+    let unmerged = [&case.left_schema, &case.right_schema]
         .iter()
         .flat_map(|s| s.fields().iter())
-        .any(|f| any_type(f.data_type(), &is_view_dict));
+        .any(|f| has_unmerged_dict(f.data_type()));
     match &r {
         Err(TestCaseError::Fail(m))
-            if views
+            if unmerged
                 && m.message()
                     .contains("Dictionary key bigger than the key type") =>
         {
             Err(known(
-                "known: dictionaries of views are not merged, so keys overflow (apache/arrow-rs#10925)",
+                "known: dictionaries are not merged unless their values are primitive or byte arrays outside a union, so keys overflow (apache/arrow-rs#10925)",
             ))
         }
         _ => r,

@@ -30,6 +30,7 @@ fn can_be_non_nullable(dt: &DataType) -> bool {
         DataType::Null => false,
         DataType::Union(fs, _) => fs.iter().all(|(_, f)| can_be_non_nullable(f.data_type())),
         DataType::RunEndEncoded(_, v) => can_be_non_nullable(v.data_type()),
+        DataType::Dictionary(_, v) => can_be_non_nullable(v),
         _ => true,
     }
 }

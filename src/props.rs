@@ -137,9 +137,9 @@ pub(crate) fn known_panic(dt: &DataType, msg: &str) -> TestCaseError {
 /// The discard for a dictionary key overflow, as a panic or an error, that
 /// is a known bug's on arrays of `dt`
 pub(crate) fn known_key_overflow(dt: &DataType) -> Option<TestCaseError> {
-    if any_type(dt, &is_view_dict) {
+    if has_unmerged_dict(dt) {
         return Some(known(
-            "known: dictionaries of views are not merged, so keys overflow (apache/arrow-rs#10925)",
+            "known: dictionaries are not merged unless their values are primitive or byte arrays outside a union, so keys overflow (apache/arrow-rs#10925)",
         ));
     }
     // interleave of a list view copies its child with MutableArrayData, which
@@ -242,14 +242,21 @@ pub fn take((values, indices): (ArrayRef, Int32Array)) -> R {
 /// A run-end encoded result of `take` merges adjacent runs of equal values,
 /// nulls included. This is arrow-rs's intent as `take_run`'s comment and
 /// tests state it, not a documented public contract: the format allows
-/// runs that are not maximal
+/// runs that are not maximal. `take_run` tells nulls by the values' own
+/// validity, so a union or dictionary value that is null only logically
+/// counts as a value, and two such runs may stay apart
 fn maximal_runs(out: &ArrayRef) -> R {
     if !matches!(out.data_type(), DataType::RunEndEncoded(..)) {
         return Ok(());
     }
     let values = make_array(out.to_data().child_data()[1].clone());
     let v = vals(values.as_ref());
-    match (1..v.len()).find(|&i| v[i] == v[i - 1]) {
+    let same = |i: usize| match (values.is_valid(i - 1), values.is_valid(i)) {
+        (false, false) => true,
+        (true, true) => v[i] != Val::Null && v[i] == v[i - 1],
+        _ => false,
+    };
+    match (1..v.len()).find(|&i| same(i)) {
         Some(i) => Err(fail(format!(
             "take on run-end encoded: runs {} and {i} hold the same value {:?}",
             i - 1,
@@ -1059,7 +1066,7 @@ pub fn sort_prop((a, descending, nulls_first, limit): (ArrayRef, bool, bool, Opt
 use crate::inventory::Inputs;
 use crate::known::{known, ree_values_nullable};
 use crate::spec::check;
-use crate::types::{any_type, is_view_dict};
+use crate::types::{any_type, has_unmerged_dict};
 use arrow_array::Datum;
 use arrow_array::Scalar;
 use arrow_array::ffi::from_ffi;

@@ -112,11 +112,14 @@ fn field(name: &str, t: &GeneratorType) -> Field {
 
 /// `t` as a child that may not be null. Null arrays are all null, and
 /// unions and run-end encoded arrays take their nulls from their children,
-/// whose own fields say whether they may be null
+/// whose own fields say whether they may be null. A dictionary of one of
+/// those has null rows wherever its values do
 fn not_null(t: GeneratorType) -> GeneratorType {
+    use GeneratorType as G;
     match t {
-        GeneratorType::Null | GeneratorType::Union(..) | GeneratorType::Ree(..) => t,
-        t => GeneratorType::NotNull(Box::new(t)),
+        G::Null | G::Union(..) | G::Ree(..) => t,
+        G::Dict(_, ref v) if matches!(**v, G::Null | G::Union(..) | G::Ree(..)) => t,
+        t => G::NotNull(Box::new(t)),
     }
 }
 
@@ -362,8 +365,8 @@ fn from_field(f: &Field) -> Result<GeneratorType, String> {
     }
 }
 
-/// `t` with no null rows. A union or run-end encoded row is null when its
-/// child's value is, so their children hold no nulls either
+/// `t` with no null rows. A union, run-end encoded or dictionary row is
+/// null when its child's value is, so their children hold no nulls either
 fn without_nulls(t: GeneratorType) -> Result<GeneratorType, String> {
     let inner = match t {
         GeneratorType::Null => return Err("a non-nullable field of type Null".to_string()),
@@ -376,6 +379,7 @@ fn without_nulls(t: GeneratorType) -> Result<GeneratorType, String> {
             ids,
         ),
         GeneratorType::Ree(r, v) => GeneratorType::Ree(r, Box::new(without_nulls(*v)?)),
+        GeneratorType::Dict(k, v) => GeneratorType::Dict(k, Box::new(without_nulls(*v)?)),
         t => t,
     };
     Ok(GeneratorType::NotNull(Box::new(inner)))
@@ -791,16 +795,6 @@ fn calendar_day() -> BoxedStrategy<i128> {
     prop_oneof![3 => select(special), 1 => -150_000i128..150_000].boxed()
 }
 
-fn dict_value() -> BoxedStrategy<GeneratorType> {
-    prop_oneof![
-        Just(GeneratorType::Utf8),
-        Just(GeneratorType::I32),
-        Just(GeneratorType::Utf8View),
-        Just(GeneratorType::Binary)
-    ]
-    .boxed()
-}
-
 /// Every integer type a dictionary key may have
 const KEY_TYPES: [DataType; 8] = [
     DataType::Int8,
@@ -818,6 +812,14 @@ pub(crate) fn ty(depth: u32) -> BoxedStrategy<GeneratorType> {
         return leaf();
     }
     let sub = move || child(ty(depth + 1));
+    // Any type but a dictionary, which Schema.fbs cannot express as the
+    // values of another, since a field has one `DictionaryEncoding`
+    let dict_value = move || {
+        ty(depth + 1).prop_map(|t| match t {
+            GeneratorType::Dict(_, v) => *v,
+            t => t,
+        })
+    };
     prop_oneof![
         10 => leaf(),
         2 => sub().prop_map(|c| GeneratorType::List(Box::new(c))),
@@ -829,9 +831,9 @@ pub(crate) fn ty(depth: u32) -> BoxedStrategy<GeneratorType> {
         3 => vec(sub(), 0..=3).prop_map(GeneratorType::Struct),
         2 => (map_key(), sub(), any::<bool>()).prop_map(|(k, v, sorted)| GeneratorType::Map(Box::new(k), Box::new(v), sorted)),
         2 => (select(KEY_TYPES.to_vec()), dict_value()).prop_map(|(k, v)| GeneratorType::Dict(k, Box::new(v))),
-        2 => (select(vec![DataType::Int16, DataType::Int32, DataType::Int64]), child(prop_oneof![Just(GeneratorType::I32), Just(GeneratorType::Utf8)].boxed()))
+        2 => (select(vec![DataType::Int16, DataType::Int32, DataType::Int64]), sub())
             .prop_map(|(r, v)| GeneratorType::Ree(r, Box::new(v))),
-        2 => (vec(child(leaf()), 1..=3), prop_oneof![Just(UnionMode::Sparse), Just(UnionMode::Dense)], any::<bool>())
+        2 => (vec(sub(), 1..=3), prop_oneof![Just(UnionMode::Sparse), Just(UnionMode::Dense)], any::<bool>())
             .prop_map(|(cs, mode, odd_ids)| {
                 // Non-default type ids, not 0..n, in about half of the unions
                 let ids = (0..cs.len() as i8).map(|i| if odd_ids { 5 + 3 * i } else { i }).collect();
@@ -1364,15 +1366,23 @@ fn pooled(t: &GeneratorType) -> BoxedStrategy<Val> {
     select(pool(t)).boxed()
 }
 
-/// A value of type `t`, null one time in five except for unions, whose
-/// nulls come from their children
+/// Whether a row of `t` may be `Val::Null`. A union row is null only
+/// through its child, and a run-end encoded row only when its value is
+fn takes_null(t: &GeneratorType) -> bool {
+    match t {
+        GeneratorType::NotNull(_) | GeneratorType::Union(..) => false,
+        GeneratorType::Ree(_, v) => takes_null(v),
+        GeneratorType::Exact(e) => takes_null(&e.built_as),
+        _ => true,
+    }
+}
+
+/// A value of type `t`, null one time in five when `t` takes a null
 pub(crate) fn val(t: &GeneratorType) -> BoxedStrategy<Val> {
     match t {
         GeneratorType::Exact(e) => val(&e.built_as),
         GeneratorType::Null => Just(Val::Null).boxed(),
-        // A run-end encoded row is null when its value is
-        GeneratorType::NotNull(_) | GeneratorType::Union(..) => value(t),
-        GeneratorType::Ree(_, v) if matches!(**v, GeneratorType::NotNull(_)) => value(t),
+        t if !takes_null(t) => value(t),
         _ => nullable(value(t)),
     }
 }
@@ -1537,10 +1547,10 @@ fn rows_with(t: &GeneratorType, n: usize, rate: BoxedStrategy<f64>) -> BoxedStra
     match t {
         GeneratorType::Exact(e) => rows(&e.built_as, n),
         GeneratorType::Ree(_, v) => {
-            let pad = if matches!(**v, GeneratorType::NotNull(_)) {
-                default_val(v)
-            } else {
+            let pad = if takes_null(v) {
                 Val::Null
+            } else {
+                default_val(v)
             };
             vec((val(t), 1..=8usize), 0..=n)
                 .prop_map(move |runs| {
@@ -3108,7 +3118,7 @@ fn build_dict(k: &DataType, v: &GeneratorType, rows: &[Val], l: &mut Layout) -> 
     let mut values: Vec<Val> = vec![];
     let mut keys: Vec<Option<i32>> = vec![];
     // A null row is a null key, or a key that points at a null value
-    let null_value = l.chance(0.7);
+    let null_value = takes_null(v) && l.chance(0.7);
     let dedup = !l.chance(0.3);
     for r in rows {
         if *r == Val::Null && !null_value {
