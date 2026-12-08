@@ -55,11 +55,11 @@ These rules keep the results meaningful.
 
 ## What the generator varies
 
-**Types.** Null, Boolean, every integer and float width except Float16, decimals of four widths with several precisions and scales (including a negative scale), dates, times, timestamps with and without time zones, durations, intervals, Utf8, LargeUtf8, Utf8View, Binary, LargeBinary, BinaryView, FixedSizeBinary (including width 0), List, LargeList, ListView, LargeListView, FixedSizeList (including size 0), Struct (including no fields), Map (sorted and unsorted), Dictionary with every key type, run-end encoded arrays with every run-end type, and sparse and dense unions (with default and non-default type ids). Types nest to depth 2.
+**Types.** Null, Boolean, every integer and float width except Float16, decimals of four widths with several precisions and scales (including a negative scale), dates, times, timestamps with and without time zones, durations, intervals, Utf8, LargeUtf8, Utf8View, Binary, LargeBinary, BinaryView, FixedSizeBinary (including width 0), List, LargeList, ListView, LargeListView, FixedSizeList (including size 0), Struct (including no fields), Map (sorted and unsorted), Dictionary with every key type, run-end encoded arrays with every run-end type, and sparse and dense unions of one to three fields (with default and non-default type ids). Types nest to depth 2, but the children of four types are restricted. Union children are leaf types only, so no dictionary, run-end encoded array, or nested type sits inside a union. Run-end encoded values are only `Int32` or `Utf8`. Dictionary values are only `Utf8`, `Int32`, `Utf8View` and `Binary`, and map keys only `Int32`, `Utf8`, `Int8` and `Binary`.
 
 **Nullability.** Child fields are not nullable one time in four, and the generator then never puts a null under them. A union or run-end encoded array cannot hold a null when none of its children can.
 
-**Lengths.** Empty and tiny arrays, lengths at byte, word and vector-lane boundaries (7 to 9, 15 to 17, 31 to 33, 63 to 65, 127 to 129, 255 to 257), a uniform range, and occasional batch sizes around 1024 and 2048.
+**Lengths.** Empty and tiny arrays, lengths at byte, word and vector-lane boundaries (7 to 9, 15 to 17, 31 to 33, 63 to 65, 127 to 129, 255 to 257), a uniform range, and occasional batch sizes around 1024 and 2048. No array is longer than 2048 rows, which is below the 8192-row default batch size of DataFusion and Comet.
 
 **Nulls.** A null rate chosen per array (none, few, some, half, or all), random data under null slots, set padding bits in validity bitmaps, and a validity bitmap with no nulls.
 

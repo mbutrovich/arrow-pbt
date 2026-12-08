@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/mbutrovich/arrow-pbt/actions/workflows/ci.yml/badge.svg)](https://github.com/mbutrovich/arrow-pbt/actions/workflows/ci.yml)
 
-Property-based tests for [arrow-rs](https://github.com/apache/arrow-rs) and the projects built on it. One generator produces valid Arrow arrays of every type in every physical layout the Arrow format allows. An independent oracle reads any array into plain values. Short properties check the compute kernels against both. A failing case shrinks to a small input and reports the seed that reproduces it.
+Property-based tests for [arrow-rs](https://github.com/apache/arrow-rs) and the projects built on it. One generator produces valid Arrow arrays of every type except Float16, in the physical layouts that [What the generator varies](docs/design.md#what-the-generator-varies) lists. An independent oracle reads any array into plain values. Short properties check the compute kernels against both. A failing case shrinks to a small input and reports the seed that reproduces it.
 
 The properties and the generator's tests have found 48 bugs: 41 in arrow-rs `main`, one in atoi, which arrow-cast uses to parse integers, and six in DataFusion `main`. Each was reported with a reproduction or linked to an existing issue. 31 of the 48 are fixed. [docs/known-bugs.md](docs/known-bugs.md) lists them.
 
@@ -10,7 +10,7 @@ arrow-pbt is an independent project. It is not part of Apache Arrow, and the Apa
 
 ## How it differs from arrow-rs's tests
 
-arrow-rs's unit tests check inputs that a contributor chose against results written by hand. Its randomized tests, such as `fuzz_filter`, draw random values for a few types. arrow-pbt draws every type in every layout the format allows, computes each expected result with an oracle that does not use arrow-rs's kernels, and shrinks a failure to a small input with a seed that reproduces it. It adds to arrow-rs's tests and does not replace them. Of the 1,348 mutants of `arrow-select` that compiled, each a copy with one small bug planted, the properties caught 69.0%, the crate's tests caught 74.9%, and the two together caught 81.5%. [Compared with other tests](docs/design.md#compared-with-other-tests) has the details.
+arrow-rs's unit tests check inputs that a contributor chose against results written by hand. Its randomized tests, such as `fuzz_filter`, draw random values for a few types. arrow-pbt draws every type except Float16 in the layouts its generator varies, computes each expected result with an oracle that does not use arrow-rs's kernels, and shrinks a failure to a small input with a seed that reproduces it. It adds to arrow-rs's tests and does not replace them. Of the 1,348 mutants of `arrow-select` that compiled, each a copy with one small bug planted, the properties caught 69.0%, the crate's tests caught 74.9%, and the two together caught 81.5%. [Compared with other tests](docs/design.md#compared-with-other-tests) has the details.
 
 ## Who it is for
 
