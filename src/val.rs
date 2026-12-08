@@ -11,7 +11,6 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
 use proptest::test_runner::TestCaseError;
-use std::cell::Cell;
 
 use crate::spec;
 
@@ -65,20 +64,6 @@ fn list_vals(child: ArrayRef) -> Val {
     Val::List(vals(child.as_ref()))
 }
 
-thread_local! {
-    /// Whether a null union row reads as `Union(type id, Null)` instead of
-    /// `Null`, for modeling kernels that order null union rows by type id
-    static KEEP_UNION_IDS: Cell<bool> = const { Cell::new(false) };
-}
-
-/// The values of `a`, with null union rows keeping their type id
-pub(crate) fn vals_keep_union_ids(a: &dyn Array) -> Vec<Val> {
-    KEEP_UNION_IDS.set(true);
-    let v = vals(a);
-    KEEP_UNION_IDS.set(false);
-    v
-}
-
 pub(crate) fn val_at(a: &dyn Array, i: usize) -> Val {
     use DataType::*;
     match a.data_type() {
@@ -90,7 +75,7 @@ pub(crate) fn val_at(a: &dyn Array, i: usize) -> Val {
             // A union has no validity of its own: a row is null when the
             // selected child's slot is
             match val_at(child.as_ref(), u.value_offset(i)) {
-                Val::Null if !KEEP_UNION_IDS.get() => Val::Null,
+                Val::Null => Val::Null,
                 v => Val::Union(tid, Box::new(v)),
             }
         }

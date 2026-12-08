@@ -1678,22 +1678,6 @@ pub fn cast_prop((x, to, safe): (ArrayRef, DataType, bool)) -> R {
         }
         Err(p) => resume_unwind(p),
     };
-    // Known: a scale increase beyond the target width's maximum precision
-    // errors for the whole cast, even with `safe` and even for zeros
-    // (apache/arrow-rs#11589, related to apache/arrow-rs#10946)
-    if let (Err(e), Some(s1), Some(s2)) = (&result, decimal_scale(&from), decimal_scale(&to)) {
-        let max_p = match to {
-            DataType::Decimal32(..) => 9,
-            DataType::Decimal64(..) => 18,
-            DataType::Decimal128(..) => 38,
-            _ => 76,
-        };
-        if s2 - s1 > max_p && e.to_string().contains("Value overflows for output scale") {
-            return Err(known(
-                "known: scale increase beyond the table (apache/arrow-rs#11589)",
-            ));
-        }
-    }
     match result {
         Err(_) if !safe && (unrepresentable || may_fail) => Ok(()),
         Err(e) => Err(ctx(format!("unexpected error {e}"))),

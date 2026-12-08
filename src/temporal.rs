@@ -598,38 +598,6 @@ fn cast_row(from: &DataType, to: &DataType, v: &Val) -> Row {
     }
 }
 
-/// What arrow-rs does where it differs from `cast_row`: coarser timestamp
-/// units truncate toward zero (apache/arrow-rs#11602)
-fn cast_row_known(from: &DataType, to: &DataType, v: &Val) -> Option<Row> {
-    use DataType::*;
-    let x = int(v);
-    let checked = |y: i128| {
-        Some(if fits(y, 64) {
-            Row::Value(raw(y, 8))
-        } else {
-            Row::Overflow
-        })
-    };
-    match (from, to) {
-        (Timestamp(fu, ftz), Timestamp(tu, ttz)) if unit_ns(tu) > unit_ns(fu) => {
-            let scaled = x * unit_ns(fu) / unit_ns(tu);
-            match (ftz, ttz) {
-                (None, Some(_)) if fits(scaled, 64) => {
-                    let utc = scaled * unit_ns(tu) - offset_ns(ttz.as_deref());
-                    if !in_calendar_range(utc.div_euclid(DAY_NS))
-                        || !in_calendar_range(scaled * unit_ns(tu) / DAY_NS)
-                    {
-                        return Some(Row::Open);
-                    }
-                    checked(utc.div_euclid(unit_ns(tu)))
-                }
-                _ => checked(scaled),
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Checks a cast's result against expected rows. `spec` runs the spec
 /// checker on the output, which casts that keep out-of-range values skip
 fn check_cast(
@@ -681,14 +649,13 @@ pub fn temporal_cast((a, to, safe): TemporalCastCase) -> R {
     check_in(a.as_ref())?;
     let from = a.data_type().clone();
     let v = vals(a.as_ref());
-    let row_of = |x: &Val, known: bool| -> Row {
-        match x {
+    let rows: Vec<Row> = v
+        .iter()
+        .map(|x| match x {
             Val::Null => Row::Value(Val::Null),
-            x if known => cast_row_known(&from, &to, x).unwrap_or_else(|| cast_row(&from, &to, x)),
             x => cast_row(&from, &to, x),
-        }
-    };
-    let rows: Vec<Row> = v.iter().map(|x| row_of(x, false)).collect();
+        })
+        .collect();
     let result = cast_with_options(
         &a,
         &to,
@@ -706,17 +673,6 @@ pub fn temporal_cast((a, to, safe): TemporalCastCase) -> R {
             to,
             DataType::Time32(_) | DataType::Time64(_) | DataType::Date64
         );
-    let Err(m) = check_cast(&result, &rows, &to, safe, !zero_copy) else {
-        return Ok(());
-    };
-    let known_rows: Vec<Row> = v.iter().map(|x| row_of(x, true)).collect();
-    if v.iter()
-        .any(|x| *x != Val::Null && cast_row_known(&from, &to, x).is_some())
-        && check_cast(&result, &known_rows, &to, safe, true).is_ok()
-    {
-        return Err(crate::known::known(
-            "known: coarser timestamp units truncate toward zero (apache/arrow-rs#11602)",
-        ));
-    }
-    Err(fail(format!("{from} to {to} (safe: {safe}): {m}")))
+    check_cast(&result, &rows, &to, safe, !zero_copy)
+        .map_err(|m| fail(format!("{from} to {to} (safe: {safe}): {m}")))
 }

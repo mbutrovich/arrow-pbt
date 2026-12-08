@@ -9,13 +9,11 @@ use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, SortOptions};
 use proptest::test_runner::TestCaseError;
 
-use crate::known::known;
 use crate::props::R;
 use crate::props::leaf_cmp;
 use crate::props::{check_in, fail};
 use crate::spec::check;
 use crate::val::check_rows;
-use crate::val::vals_keep_union_ids;
 use crate::val::{Val, vals};
 use arrow_row::Rows;
 use std::mem::replace;
@@ -28,15 +26,7 @@ pub type SortCase = (Vec<ArrayRef>, Vec<SortOptions>, Option<usize>);
 /// type ids. Lists compare element by element and then by length, structs
 /// field by field, unions by type id and then by value, and dictionaries and
 /// run-end encoded arrays by their values. Floats use IEEE totalOrder
-///
-/// With `union_bug`, unions follow the order the row format gives them
-/// (apache/arrow-rs#11598): their values compare
-/// ascending with nulls first when `nulls_first != descending`, and only the
-/// type id follows `descending`. With values read by `vals_keep_union_ids`,
-/// a null union row then sorts by its type id like any other
-fn ord_with(dt: &DataType, a: &Val, b: &Val, o: SortOptions, union_bug: bool) -> Ordering {
-    let ord_val =
-        |dt: &DataType, a: &Val, b: &Val, o: SortOptions| ord_with(dt, a, b, o, union_bug);
+fn ord_val(dt: &DataType, a: &Val, b: &Val, o: SortOptions) -> Ordering {
     let null = if o.nulls_first {
         Ordering::Less
     } else {
@@ -83,19 +73,7 @@ fn ord_with(dt: &DataType, a: &Val, b: &Val, o: SortOptions, union_bug: bool) ->
         (DataType::Union(fs, _), Val::Union(i, x), Val::Union(j, y)) => match i.cmp(j) {
             Ordering::Equal => {
                 let child = fs.iter().find(|(id, _)| id == i).unwrap().1.data_type();
-                if union_bug {
-                    ord_val(
-                        child,
-                        x,
-                        y,
-                        SortOptions {
-                            descending: false,
-                            nulls_first: o.nulls_first != o.descending,
-                        },
-                    )
-                } else {
-                    ord_val(child, x, y, o)
-                }
+                ord_val(child, x, y, o)
             }
             c => dir(c),
         },
@@ -111,25 +89,14 @@ fn ord_rows(
     i: usize,
     j: usize,
 ) -> Ordering {
-    ord_rows_with(types, cols, opts, i, j, false)
-}
-
-fn ord_rows_with(
-    types: &[DataType],
-    cols: &[Vec<Val>],
-    opts: &[SortOptions],
-    i: usize,
-    j: usize,
-    union_bug: bool,
-) -> Ordering {
     (0..cols.len())
-        .map(|c| ord_with(&types[c], &cols[c][i], &cols[c][j], opts[c], union_bug))
+        .map(|c| ord_val(&types[c], &cols[c][i], &cols[c][j], opts[c]))
         .find(|c| c.is_ne())
         .unwrap_or(Ordering::Equal)
 }
 
 /// Checks that the rows of `chunks` ascend in the order of `options`:
-/// lexicographic over the columns, each compared as [`ord_with`] defines,
+/// lexicographic over the columns, each compared as [`ord_val`] defines,
 /// which is the order `lexsort` sorts by (floats in IEEE totalOrder, so
 /// `-0.0` before `0.0`). `chunks` are consecutive pieces of the same columns,
 /// such as the batches of a stream, so the order must also hold from the last
@@ -188,7 +155,7 @@ pub fn check_ascending(
         let v: Vec<Vec<Val>> = chunk.iter().map(|c| vals(c.as_ref())).collect();
         let ord = |a: &[Vec<Val>], i: usize, b: &[Vec<Val>], j: usize| {
             (0..types.len())
-                .map(|c| ord_with(&types[c], &a[c][i], &b[c][j], options[c], false))
+                .map(|c| ord_val(&types[c], &a[c][i], &b[c][j], options[c]))
                 .find(|o| o.is_ne())
                 .unwrap_or(Ordering::Equal)
         };
@@ -272,24 +239,13 @@ pub fn row_format((cols, opts, split): SortCase) -> R {
     };
     let (head, tail) = (part(0, k)?, part(k, n - k)?);
     let row = |i: usize| if i < k { head.row(i) } else { tail.row(i - k) };
-    let v_ids: Vec<Vec<Val>> = cols
-        .iter()
-        .map(|c| vals_keep_union_ids(c.as_ref()))
-        .collect();
     let sorted = oracle_sorted(&types, &v, &opts, n);
-    // Pairs that match the known union bug are skipped, and the case is
-    // discarded at the end only if every other check passes
-    let mut union_known = false;
     for w in sorted.windows(2) {
         let (want, got) = (
             ord_rows(&types, &v, &opts, w[0], w[1]),
             row(w[0]).cmp(&row(w[1])),
         );
         if want != got {
-            if got == ord_rows_with(&types, &v_ids, &opts, w[0], w[1], true) {
-                union_known = true;
-                continue;
-            }
             return Err(fail(format!(
                 "rows {} and {}: compare {got:?}, expected {want:?}",
                 w[0], w[1]
@@ -301,10 +257,6 @@ pub fn row_format((cols, opts, split): SortCase) -> R {
         let j = (i * 7 + 3) % n;
         let (want, got) = (ord_rows(&types, &v, &opts, i, j), row(i).cmp(&row(j)));
         if want != got {
-            if got == ord_rows_with(&types, &v_ids, &opts, i, j, true) {
-                union_known = true;
-                continue;
-            }
             return Err(fail(format!(
                 "rows {i} and {j}: compare {got:?}, expected {want:?}"
             )));
@@ -338,11 +290,6 @@ pub fn row_format((cols, opts, split): SortCase) -> R {
                 v[c].get(i)
             )));
         }
-    }
-    if union_known {
-        return Err(known(
-            "known: row format orders unions unlike lexsort (apache/arrow-rs#11598)",
-        ));
     }
     Ok(())
 }

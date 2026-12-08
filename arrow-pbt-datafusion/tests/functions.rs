@@ -11,7 +11,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, Int64Array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use arrow_pbt::known::known;
 use arrow_pbt::run::{caught, check};
 use arrow_pbt::val::Val;
 use arrow_pbt_datafusion::{Arg, Call, calls, check_broadcast, check_row_by_row};
@@ -29,18 +28,16 @@ use proptest::test_runner::TestCaseError;
 /// unchanged, since the laws call the function directly, after the planner
 /// would have coerced its arguments
 fn laws(name: &str, udf: &ScalarUDF, signatures: &[Vec<DataType>]) {
-    laws_with(name, udf, signatures, |_| Ok(()), |_, e| e);
+    laws_with(name, udf, signatures, |_| Ok(()));
 }
 
-/// `laws` with filters: `before` checks a call before the laws run it, for a
-/// bug that aborts the process or a result over the budget, and `after` maps
-/// a failure to its known-bug discard
+/// `laws` with a filter: `before` checks a call before the laws run it, for a
+/// bug that aborts the process or a result over the budget
 fn laws_with(
     name: &str,
     udf: &ScalarUDF,
     signatures: &[Vec<DataType>],
     before: impl Fn(&Call) -> Result<(), TestCaseError> + Sync,
-    after: impl Fn(&Call, TestCaseError) -> TestCaseError + Sync,
 ) {
     for types in signatures {
         let fields: Vec<FieldRef> = types
@@ -64,7 +61,6 @@ fn laws_with(
             check_broadcast(udf, &call)?;
             check_row_by_row(udf, &call)
         })
-        .map_err(|e| after(&call, e))
     });
 }
 
@@ -161,30 +157,6 @@ fn pad_before(call: &Call) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-// With a scalar length, `lpad` and `rpad` reject a length above `i32::MAX`
-// before they read any row, while the array path returns NULL for a row
-// whose string or fill is NULL. So such a row errors only when its length is
-// a scalar. Found by this harness on DataFusion main at e2dc8b048b
-// (apache/datafusion#27482)
-fn pad_after(call: &Call, e: TestCaseError) -> TestCaseError {
-    let null_long = (0..rows(call)).any(|i| {
-        matches!(row(&call.args[1], i), Val::I64(n) if *n > i64::from(i32::MAX))
-            && call.args.iter().any(|a| *row(a, i) == Val::Null)
-    });
-    match &e {
-        TestCaseError::Fail(m)
-            if null_long
-                && m.to_string()
-                    .contains("too large, maximum allowed length is") =>
-        {
-            known(
-                "known: lpad and rpad reject a scalar length above i32::MAX on a NULL string or fill (apache/datafusion#27482)",
-            )
-        }
-        _ => e,
-    }
-}
-
 #[test]
 fn lpad() {
     let types = [
@@ -192,7 +164,7 @@ fn lpad() {
         per_string(|s| vec![s.clone(), Int64, s]),
     ]
     .concat();
-    laws_with("lpad", &unicode::lpad(), &types, pad_before, pad_after);
+    laws_with("lpad", &unicode::lpad(), &types, pad_before);
 }
 
 #[test]
@@ -202,13 +174,13 @@ fn rpad() {
         per_string(|s| vec![s.clone(), Int64, s]),
     ]
     .concat();
-    laws_with("rpad", &unicode::rpad(), &types, pad_before, pad_after);
+    laws_with("rpad", &unicode::rpad(), &types, pad_before);
 }
 
 #[test]
 fn repeat() {
     let types = per_string(|s| vec![s, Int64]);
-    laws_with("repeat", &string::repeat(), &types, repeat_before, |_, e| e);
+    laws_with("repeat", &string::repeat(), &types, repeat_before);
 }
 
 fn one_of_each(types: &[DataType]) -> Vec<Vec<DataType>> {
