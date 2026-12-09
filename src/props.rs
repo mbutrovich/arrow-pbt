@@ -1229,6 +1229,19 @@ fn div_trunc(a: &BigInt, b: &BigInt) -> BigInt {
     a / b
 }
 
+/// Integer division rounded half away from zero, as apache/arrow-rs#12609
+/// divides decimals
+fn div_round(a: &BigInt, b: &BigInt) -> BigInt {
+    let (q, r) = (a / b, a % b);
+    if r.abs() * 2 < b.abs() {
+        q
+    } else if a.is_negative() != b.is_negative() {
+        q - 1
+    } else {
+        q + 1
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Expect {
     Value(BigInt),
@@ -1289,7 +1302,7 @@ fn reference(
                 } else {
                     (l.clone(), r * pow10(-e))
                 };
-                done(div_trunc(&num, &den), fits(out, &den))
+                done(div_round(&num, &den), fits(out, &den))
             }
             "rem" => {
                 if r.is_zero() {
