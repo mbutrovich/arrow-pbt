@@ -10,6 +10,8 @@ use proptest::test_runner::TestCaseError;
 use crate::props::R;
 use crate::props::can_hold_null;
 use crate::props::{check_in, fail, known_key_overflow, known_panic};
+use crate::props::{guarded_take, int16_take_bound, known_take_overflow};
+use crate::props::{int16_concat_bound, int16_run_end_rows, run_end_overflow};
 use crate::run::{caught, panic_message};
 use crate::val::check_rows;
 use crate::val::{Val, vals};
@@ -157,8 +159,17 @@ fn concat_batches_body((schema, batches, _, _): CoalesceCase) -> R {
             expected[c].extend(rows);
         }
     }
-    let out = arrow_select::concat::concat_batches(&schema, batches.iter().map(|(b, _)| b))
-        .map_err(|e| fail(format!("concat_batches: {e}")))?;
+    let bound = (0..schema.fields().len())
+        .map(|c| {
+            let cols: Vec<&dyn Array> = batches.iter().map(|(b, _)| b.column(c).as_ref()).collect();
+            int16_concat_bound(&cols)
+        })
+        .max()
+        .unwrap_or(0);
+    let out = match arrow_select::concat::concat_batches(&schema, batches.iter().map(|(b, _)| b)) {
+        Err(e) if run_end_overflow(&e, bound) => return Ok(()),
+        r => r.map_err(|e| fail(format!("concat_batches: {e}")))?,
+    };
     check_concatenated(&schema, &[out], &expected)
 }
 
@@ -221,7 +232,16 @@ fn take_record_batch_body((batch, indices): (RecordBatch, Int32Array)) -> R {
             ))),
         };
     }
-    let r = take_record_batch(&batch, &indices);
+    let bound = batch
+        .columns()
+        .iter()
+        .map(|c| int16_take_bound(c.as_ref(), &indices))
+        .max()
+        .unwrap_or(0);
+    let r = match guarded_take(bound, || take_record_batch(&batch, &indices))? {
+        Err(e) if run_end_overflow(&e, bound) => return Ok(()),
+        r => r,
+    };
     let no_null = indices.null_count() > 0
         && schema
             .fields()
@@ -299,7 +319,22 @@ fn interleave_record_batch_body((batches, indices): InterleaveBatches) -> R {
     // A struct of the columns, so that a known bug in any column matches
     let columns = DataType::Struct(schema.fields().clone());
     let r = r.map_err(|p| known_panic(&columns, &panic_message(&*p)))?;
-    let out = r.map_err(|e| fail(format!("interleave_record_batch: {e}")))?;
+    let bound = (0..schema.fields().len())
+        .map(|c| {
+            let cols: Vec<&dyn Array> = batches.iter().map(|b| b.column(c).as_ref()).collect();
+            int16_run_end_rows(
+                schema.field(c).data_type(),
+                &cols,
+                indices.iter().copied(),
+                0,
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    let out = match r {
+        Err(e) if run_end_overflow(&e, bound) => return Ok(()),
+        r => r.map_err(|e| fail(format!("interleave_record_batch: {e}")))?,
+    };
     check_batch(&out, &schema, indices.len(), |c| {
         let vs: Vec<Vec<Val>> = batches.iter().map(|b| vals(b.column(c).as_ref())).collect();
         indices.iter().map(|&(b, r)| vs[b][r].clone()).collect()
@@ -354,6 +389,18 @@ fn coalesce_body((schema, batches, target, biggest): CoalesceCase) -> R {
             expected[c].extend(rows);
         }
         pushed += n;
+        // Indices and pairs can select more rows than `Int16` run ends allow
+        let bound = (0..b.num_columns())
+            .map(|c| match &push {
+                Push::Indices(i) => int16_take_bound(b.column(c).as_ref(), i),
+                Push::Interleaved(pairs) => {
+                    let cols: Vec<&dyn Array> = all.iter().map(|x| x.column(c).as_ref()).collect();
+                    int16_run_end_rows(b.column(c).data_type(), &cols, pairs.iter().copied(), 0)
+                }
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
         // A known bug's panic in any column is discarded
         let r = catch_unwind(AssertUnwindSafe(|| match &push {
             Push::Plain => co.push_batch(b),
@@ -372,8 +419,14 @@ fn coalesce_body((schema, batches, target, biggest): CoalesceCase) -> R {
             Push::Indices(i) => co.push_batch_with_indices(b, i),
             Push::Interleaved(pairs) => co.push_batch_interleaved(&all, pairs),
         }))
-        .map_err(|p| known_panic(&columns, &panic_message(&*p)))?;
-        r.map_err(|e| fail(format!("push {k} ({push:?}): {e}")))?;
+        .map_err(|p| {
+            let msg = panic_message(&*p);
+            known_take_overflow(&msg, bound).unwrap_or_else(|| known_panic(&columns, &msg))
+        })?;
+        match r {
+            Err(e) if run_end_overflow(&e, bound) => return Ok(()),
+            r => r.map_err(|e| fail(format!("push {k} ({push:?}): {e}")))?,
+        }
         // No batches is an error, as it is for `interleave_record_batch`, and
         // pushes nothing
         if let Push::Interleaved(_) = push {

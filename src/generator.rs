@@ -1208,7 +1208,10 @@ fn numeric_rows(t: &GeneratorType, n: usize, rate: BoxedStrategy<f64>) -> BoxedS
 // ---------------------------------------------------------------- sizes
 
 /// Lengths: tiny ones, byte, word and vector-lane boundaries, a uniform
-/// range, and occasional batch sizes
+/// range, any size up to the 8192-row default batch size of DataFusion and
+/// Comet, as a filter or a join leaves a batch, those batch sizes and their
+/// neighbors, and rarely the 32768 rows some Comet users configure. A type
+/// with `Int16` run ends holds at most [`max_len`] rows
 ///
 /// # Example
 ///
@@ -1218,16 +1221,254 @@ fn numeric_rows(t: &GeneratorType, n: usize, rate: BoxedStrategy<f64>) -> BoxedS
 /// use proptest::test_runner::TestRunner;
 /// let mut runner = TestRunner::deterministic();
 /// let n = len().new_tree(&mut runner).unwrap().current();
-/// assert!(n <= 2048);
+/// assert!(n <= 32768);
 /// ```
 pub fn len() -> BoxedStrategy<usize> {
+    // Long lengths cost the most per case, nested types more than their
+    // length, so they get low weights: a mean of about 580 rows
     prop_oneof![
-        4 => 0..=8usize,
-        3 => select(vec![7usize, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257]),
-        4 => 0..=300usize,
-        1 => select(vec![1023usize, 1024, 1025, 2048]),
+        64 => 0..=8usize,
+        48 => select(vec![7usize, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257]),
+        64 => 0..=300usize,
+        8 => 301..=8192usize,
+        7 => select(vec![1023usize, 1024, 1025, 2048, 4096, 8191, 8192, 8193]),
+        1 => select(vec![32767usize, 32768]),
     ]
     .boxed()
+}
+
+/// The most rows an array with `Int16` run ends can hold
+const INT16_RUN_ENDS: usize = i16::MAX as usize;
+
+/// The most rows an array of `t` can hold. An array with `Int16` run ends
+/// holds at most `i16::MAX` rows, and a fixed-size list over one holds that
+/// divided by its size. Any other type has no limit
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use arrow_pbt::generator::{GeneratorType, max_len};
+/// use arrow_schema::{DataType, Field};
+/// let ree = DataType::RunEndEncoded(
+///     Arc::new(Field::new("run_ends", DataType::Int16, false)),
+///     Arc::new(Field::new("values", DataType::Utf8, true)),
+/// );
+/// assert_eq!(max_len(&GeneratorType::try_from(&ree).unwrap()), 32767);
+/// let fsl = DataType::FixedSizeList(Arc::new(Field::new("item", ree, true)), 2);
+/// assert_eq!(max_len(&GeneratorType::try_from(&fsl).unwrap()), 16383);
+/// assert_eq!(max_len(&GeneratorType::Utf8), usize::MAX);
+/// ```
+pub fn max_len(t: &GeneratorType) -> usize {
+    if !has_int16_run_ends(t) {
+        return usize::MAX;
+    }
+    INT16_RUN_ENDS / floor(t).max(1)
+}
+
+/// The most rows a row of `t` adds to an array with `Int16` run ends inside
+/// it once `trim` has dropped every list item it can. A null row holds
+/// `default_val`, which nothing trims
+fn floor(t: &GeneratorType) -> usize {
+    use GeneratorType as G;
+    if !has_int16_run_ends(t) {
+        return 0;
+    }
+    let null = int16_run_end_rows(t, &[Val::Null]);
+    let shape = match t {
+        G::NotNull(c) => floor(c),
+        G::Exact(e) => floor(&e.built_as),
+        G::Ree(r, v) => usize::from(*r == DataType::Int16).max(floor(v)),
+        G::Fsl(c, n) => *n as usize * floor(c),
+        G::Struct(fs) => fs.iter().map(floor).max().unwrap_or(0),
+        // Every sparse child has a row, the default where the row is another
+        // child's
+        G::Union(cs, mode, _) => cs
+            .iter()
+            .map(|c| match mode {
+                UnionMode::Sparse => floor(c).max(int16_run_end_rows(c, &[default_val(c)])),
+                UnionMode::Dense => floor(c),
+            })
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    };
+    null.max(shape)
+}
+
+/// The most rows an array of every field of `schema` can hold
+pub(crate) fn schema_max_len(schema: &Schema) -> usize {
+    schema
+        .fields()
+        .iter()
+        .filter_map(|f| GeneratorType::try_from(f.as_ref()).ok())
+        .map(|t| max_len(&t))
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
+fn has_int16_run_ends(t: &GeneratorType) -> bool {
+    match t {
+        GeneratorType::Ree(DataType::Int16, _) => true,
+        GeneratorType::NotNull(c)
+        | GeneratorType::List(c)
+        | GeneratorType::LargeList(c)
+        | GeneratorType::ListView(c)
+        | GeneratorType::LargeListView(c)
+        | GeneratorType::Fsl(c, _)
+        | GeneratorType::Dict(_, c)
+        | GeneratorType::Ree(_, c) => has_int16_run_ends(c),
+        GeneratorType::Exact(e) => has_int16_run_ends(&e.built_as),
+        GeneratorType::Struct(cs) | GeneratorType::Union(cs, ..) => {
+            cs.iter().any(has_int16_run_ends)
+        }
+        GeneratorType::Map(k, v, _) => has_int16_run_ends(k) || has_int16_run_ends(v),
+        _ => false,
+    }
+}
+
+/// Whether an array of `t` built from `rows` keeps every array with `Int16`
+/// run ends inside it within `i16::MAX` rows. Where the layout adds padding
+/// or garbage, it checks the rows with them first and leaves them out when
+/// they do not fit
+fn fits(t: &GeneratorType, rows: &[Val]) -> bool {
+    int16_run_end_rows(t, rows) <= INT16_RUN_ENDS
+}
+
+/// The type a map is built as: a list of its entries, so a null row holds
+/// that list's `default_val`, one default entry
+fn map_as_list(k: &GeneratorType, v: &GeneratorType) -> GeneratorType {
+    GeneratorType::List(Box::new(GeneratorType::Struct(vec![k.clone(), v.clone()])))
+}
+
+/// The most rows any array with `Int16` run ends inside `t` holds when an
+/// array of `t` is built from `rows`, before the layout adds padding or
+/// garbage. A null row counts as `default_val`, which is what a layout puts
+/// under it when it adds no garbage. Dictionary values count as none, since
+/// they come from a pool of a few values
+fn int16_run_end_rows(t: &GeneratorType, rows: &[Val]) -> usize {
+    use GeneratorType as G;
+    if !has_int16_run_ends(t) {
+        return 0;
+    }
+    let filled = || {
+        rows.iter().map(|v| match v {
+            Val::Null => default_val(t),
+            v => v.clone(),
+        })
+    };
+    let column = |j: usize| -> Vec<Val> {
+        filled()
+            .map(|v| match v {
+                Val::Struct(mut xs) => xs.swap_remove(j),
+                v => unreachable!("{v:?}"),
+            })
+            .collect()
+    };
+    match t {
+        G::NotNull(c) => int16_run_end_rows(c, rows),
+        G::Exact(e) => int16_run_end_rows(&e.built_as, rows),
+        // The values are one row per run, so no more than the rows
+        G::Ree(r, v) => {
+            let own = if *r == DataType::Int16 { rows.len() } else { 0 };
+            own.max(int16_run_end_rows(v, rows))
+        }
+        G::List(c) | G::LargeList(c) | G::ListView(c) | G::LargeListView(c) | G::Fsl(c, _) => {
+            let flat: Vec<Val> = filled().flat_map(|v| items(&v).to_vec()).collect();
+            int16_run_end_rows(c, &flat)
+        }
+        G::Map(k, v, _) => int16_run_end_rows(&map_as_list(k, v), rows),
+        G::Struct(fs) => (0..fs.len())
+            .map(|j| int16_run_end_rows(&fs[j], &column(j)))
+            .max()
+            .unwrap_or(0),
+        // A sparse child has a row for every row, a dense child only for its
+        // own
+        G::Union(cs, mode, ids) => (0..cs.len())
+            .map(|c| {
+                let col: Vec<Val> = rows
+                    .iter()
+                    .filter_map(|v| match v {
+                        Val::Union(t, x) if *t == ids[c] => Some((**x).clone()),
+                        _ if *mode == UnionMode::Sparse => Some(default_val(&cs[c])),
+                        _ => None,
+                    })
+                    .collect();
+                int16_run_end_rows(&cs[c], &col)
+            })
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// `rows` with list items dropped from the end, so that no array with
+/// `Int16` run ends inside `t` holds more than `i16::MAX` rows. Each row
+/// keeps at least what trimming it to nothing leaves, and the rows before it
+/// take what remains in order, so the trimmed rows are the last ones
+fn fit_int16_run_ends(t: &GeneratorType, rows: Vec<Val>) -> Vec<Val> {
+    if int16_run_end_rows(t, &rows) <= INT16_RUN_ENDS {
+        return rows;
+    }
+    let weight = |v: &Val| int16_run_end_rows(t, std::slice::from_ref(v));
+    // Counting each row on its own overcounts when `t` holds more than one
+    // such array, which only trims more
+    let least: Vec<usize> = rows.iter().map(|v| weight(&trim(t, v, 0))).collect();
+    let mut room = INT16_RUN_ENDS.saturating_sub(least.iter().sum());
+    rows.into_iter()
+        .zip(least)
+        .map(|(v, least)| {
+            let v = trim(t, &v, least + room);
+            room -= weight(&v) - least;
+            v
+        })
+        .collect()
+}
+
+/// `v` with list items dropped from the end, so that it adds at most `room`
+/// rows to any array with `Int16` run ends inside `t`, or as few as it can.
+/// Fixed-size lists, structs and unions keep their shape
+fn trim(t: &GeneratorType, v: &Val, room: usize) -> Val {
+    use GeneratorType as G;
+    if !has_int16_run_ends(t) || *v == Val::Null {
+        return v.clone();
+    }
+    let weight = |c: &GeneratorType, x: &Val| int16_run_end_rows(c, std::slice::from_ref(x));
+    // Items in order while they fit, then the first one that does not,
+    // trimmed. With `all`, every item stays, each trimmed to fit
+    let seq = |c: &GeneratorType, xs: &[Val], all: bool| -> Val {
+        let least: Vec<usize> = xs.iter().map(|x| weight(c, &trim(c, x, 0))).collect();
+        let mut room = room.saturating_sub(if all { least.iter().sum() } else { 0 });
+        let mut out = vec![];
+        for (x, least) in xs.iter().zip(least) {
+            let reserve = if all { least } else { 0 };
+            let x = trim(c, x, reserve + room);
+            let w = weight(c, &x);
+            if !all && w > room {
+                break;
+            }
+            room -= w - reserve;
+            out.push(x);
+        }
+        Val::List(out)
+    };
+    match (t, v) {
+        (G::NotNull(c) | G::Ree(_, c), v) => trim(c, v, room),
+        (G::Exact(e), v) => trim(&e.built_as, v, room),
+        (G::List(c) | G::LargeList(c) | G::ListView(c) | G::LargeListView(c), Val::List(xs)) => {
+            seq(c, xs, false)
+        }
+        (G::Fsl(c, _), Val::List(xs)) => seq(c, xs, true),
+        (G::Map(k, vt, _), v) => trim(&map_as_list(k, vt), v, room),
+        (G::Struct(fs), Val::Struct(xs)) => {
+            Val::Struct(fs.iter().zip(xs).map(|(f, x)| trim(f, x, room)).collect())
+        }
+        (G::Union(cs, _, ids), Val::Union(id, x)) => {
+            let c = ids.iter().position(|i| i == id).unwrap();
+            Val::Union(*id, Box::new(trim(&cs[c], x, room)))
+        }
+        (_, v) => v.clone(),
+    }
 }
 
 // ---------------------------------------------------------------- rows
@@ -1592,11 +1833,27 @@ pub(crate) fn block_rows(t: &GeneratorType, n: usize) -> BoxedStrategy<Vec<Val>>
         .boxed()
 }
 
+/// `n` rows of `t`. When `t` has `Int16` run ends, list items are dropped
+/// from the last rows as needed, so that the array fits them
+///
+/// # Panics
+///
+/// When `n` is above [`max_len`] of `t`
 pub fn rows(t: &GeneratorType, n: usize) -> BoxedStrategy<Vec<Val>> {
-    match t {
+    assert!(
+        n <= max_len(t),
+        "{n} rows exceed max_len {} of {t:?}",
+        max_len(t)
+    );
+    let r = match t {
         GeneratorType::NotNull(t) => rows_with(t, n, Just(0.0).boxed()),
         t => rows_with(t, n, null_rate()),
+    };
+    if !has_int16_run_ends(t) {
+        return r;
     }
+    let t = t.clone();
+    r.prop_map(move |rows| fit_int16_run_ends(&t, rows)).boxed()
 }
 
 /// `n` rows of `t`, with the share of null rows drawn from `rate`
@@ -1766,7 +2023,7 @@ pub fn all_types() -> BoxedStrategy<GeneratorType> {
 /// ```
 pub fn array_of(types: BoxedStrategy<GeneratorType>) -> BoxedStrategy<GeneratedArray> {
     (types, len())
-        .prop_flat_map(|(t, n)| array(&t, n, ValueDomain::Arrow))
+        .prop_flat_map(|(t, n)| array(&t, n.min(max_len(&t)), ValueDomain::Arrow))
         .boxed()
 }
 
@@ -1787,6 +2044,10 @@ pub enum ValueDomain {
 /// its rows and in the valid slots its layout fills. A project that rejects
 /// decimals past their precision, as DataFusion does, needs
 /// [`ValueDomain::Logical`]
+///
+/// # Panics
+///
+/// When `n` is above [`max_len`] of `ty`
 ///
 /// # Example
 ///
@@ -1900,6 +2161,10 @@ pub fn schemas() -> BoxedStrategy<SchemaRef> {
 ///
 /// When the generator cannot build the type of a field, such as `Float16`
 ///
+/// # Panics
+///
+/// When `n` is above [`max_len`] of a field's type
+///
 /// # Example
 ///
 /// ```
@@ -1925,7 +2190,8 @@ pub fn batch(
 }
 
 /// Zero to four batches of `schema`, none one time in ten, each with its own
-/// length as [`len`] draws it, which includes no rows
+/// length as [`len`] draws it, which includes no rows, and at most
+/// [`max_len`] of every field's type
 ///
 /// # Errors
 ///
@@ -1951,8 +2217,9 @@ pub fn batches(
 ) -> Result<BoxedStrategy<Vec<GeneratedBatch>>, String> {
     let types = column_types(schema)?;
     let schema = schema.clone();
+    let most = types.iter().map(max_len).min().unwrap_or(usize::MAX);
     let one = len()
-        .prop_flat_map(move |n| batch_of(&schema, &types, n, domain))
+        .prop_flat_map(move |n| batch_of(&schema, &types, n.min(most), domain))
         .boxed();
     Ok(prop_oneof![1 => Just(0usize), 9 => 1..=4usize]
         .prop_flat_map(move |k| vec(one.clone(), k))
@@ -2038,6 +2305,10 @@ pub fn value_pool(ty: &GeneratorType) -> BoxedStrategy<Vec<Val>> {
 /// When the generator cannot build the type of a field, when there is not
 /// one entry in `pools` for each field, or when a pool holds a null for a
 /// non-nullable field or is empty and `n` is not 0
+///
+/// # Panics
+///
+/// When `n` is above [`max_len`] of a field's type
 ///
 /// # Example
 ///
@@ -2689,6 +2960,9 @@ fn build_node(t: &GeneratorType, rows: &[Val], l: &mut Layout) -> ArrayRef {
         let mut all: Vec<Val> = (0..pre).map(|_| l.garbage(t)).collect();
         all.extend_from_slice(rows);
         all.extend((0..post).map(|_| l.garbage(t)));
+        if !fits(t, &all) {
+            return build_plain(t, rows, l);
+        }
         let padded = build_plain(t, &all, l);
         let mut mode = l.pick(&[Slicing::Array, Slicing::Data, Slicing::Ffi, Slicing::Parent]);
         // Known: arrow-rs's FFI import rejects the format string `+us:` or
@@ -2779,7 +3053,7 @@ fn under_nulls(t: &GeneratorType, rows: &[Val], l: &mut Layout) -> (Vec<Val>, Op
     // so that the array can still have no data buffer
     let all_inline = matches!(t, GeneratorType::Utf8View | GeneratorType::BinaryView)
         && rows.iter().all(|v| *v == inline(v.clone()));
-    let filled = rows
+    let filled: Vec<Val> = rows
         .iter()
         .map(|v| match v {
             Val::Null if garbage && all_inline => inline(l.garbage(t)),
@@ -2791,6 +3065,13 @@ fn under_nulls(t: &GeneratorType, rows: &[Val], l: &mut Layout) -> (Vec<Val>, Op
             v => v.clone(),
         })
         .collect();
+    if !fits(t, &filled) {
+        let defaults = rows.iter().map(|v| match v {
+            Val::Null => default_val(t),
+            v => v.clone(),
+        });
+        return (defaults.collect(), nulls);
+    }
     (filled, nulls)
 }
 
@@ -3118,6 +3399,9 @@ fn child_node(c: &GeneratorType, rows: &[Val], l: &mut Layout) -> ArrayRef {
     let pad = l.range(1, 3);
     let mut padded: Vec<Val> = (0..pad).map(|_| l.garbage(c)).collect();
     padded.extend_from_slice(rows);
+    if !fits(c, &padded) {
+        return build_node(c, rows, l);
+    }
     build_node(c, &padded, l).slice(pad, rows.len())
 }
 
@@ -3140,29 +3424,37 @@ fn build_list_view(c: &GeneratorType, rows: &[Val], l: &mut Layout, large: bool)
     if l.chance(0.5) {
         order.reverse();
     }
-    let mut flat: Vec<Val> = vec![];
-    let mut offsets = vec![0i32; rows.len()];
-    let mut sizes = vec![0i32; rows.len()];
     let share = l.chance(0.3);
-    for &i in &order {
-        let xs = items(&rows[i]);
-        // Rows with the same items can share one range of the child
-        let found = (share && !xs.is_empty() && flat.len() >= xs.len())
-            .then(|| {
-                (0..=flat.len().saturating_sub(xs.len())).find(|&p| flat[p..p + xs.len()] == *xs)
-            })
-            .flatten();
-        if let Some(p) = found {
-            offsets[i] = p as i32;
+    let place = |gaps: bool, l: &mut Layout| {
+        let mut flat: Vec<Val> = vec![];
+        let mut offsets = vec![0i32; rows.len()];
+        let mut sizes = vec![0i32; rows.len()];
+        for &i in &order {
+            let xs = items(&rows[i]);
+            // Rows with the same items can share one range of the child
+            let found = (share && !xs.is_empty() && flat.len() >= xs.len())
+                .then(|| {
+                    (0..=flat.len().saturating_sub(xs.len()))
+                        .find(|&p| flat[p..p + xs.len()] == *xs)
+                })
+                .flatten();
+            if let Some(p) = found {
+                offsets[i] = p as i32;
+                sizes[i] = xs.len() as i32;
+                continue;
+            }
+            if gaps && inhabited(c) && l.chance(0.3) {
+                flat.push(l.garbage(c));
+            }
+            offsets[i] = flat.len() as i32;
             sizes[i] = xs.len() as i32;
-            continue;
+            flat.extend(xs.iter().cloned());
         }
-        if inhabited(c) && l.chance(0.3) {
-            flat.push(l.garbage(c));
-        }
-        offsets[i] = flat.len() as i32;
-        sizes[i] = xs.len() as i32;
-        flat.extend(xs.iter().cloned());
+        (flat, offsets, sizes)
+    };
+    let (mut flat, mut offsets, mut sizes) = place(true, l);
+    if !fits(c, &flat) {
+        (flat, offsets, sizes) = place(false, l);
     }
     let child = child_node(c, &flat, l);
     let f = Arc::new(field("item", c));
@@ -3328,21 +3620,24 @@ fn build_union(
                 .iter()
                 .enumerate()
                 .map(|(c, ct)| {
-                    let col: Vec<Val> = rows
-                        .iter()
-                        .map(|v| match v {
-                            Val::Union(t, x) if child_of(*t) == c => (**x).clone(),
-                            _ => l.garbage(ct),
-                        })
-                        .collect();
+                    let fill = |other: &mut dyn FnMut() -> Val| -> Vec<Val> {
+                        rows.iter()
+                            .map(|v| match v {
+                                Val::Union(t, x) if child_of(*t) == c => (**x).clone(),
+                                _ => other(),
+                            })
+                            .collect()
+                    };
+                    let mut col = fill(&mut || l.garbage(ct));
+                    if !fits(ct, &col) {
+                        col = fill(&mut || default_val(ct));
+                    }
                     build_node(ct, &col, l)
                 })
                 .collect();
             Arc::new(UnionArray::try_new(fields, tids.into(), None, children).unwrap())
         }
         UnionMode::Dense => {
-            let mut cols: Vec<Vec<Val>> = vec![vec![]; cs.len()];
-            let mut offsets = vec![];
             // Kernels slice a child instead of taking from it when its offsets
             // are sequential, so each array's offsets take one of three
             // shapes. Plain offsets reach those fast paths, and mixed ones,
@@ -3360,35 +3655,47 @@ fn build_union(
                 1 => 64.min(n),
                 _ => n - n % 64,
             };
-            let mut share_left = mode == 2 && l.chance(0.5);
-            for (i, v) in rows.iter().enumerate() {
-                let Val::Union(t, x) = v else { unreachable!() };
-                let c = child_of(*t);
-                // Rows with the same value may share a child slot. The format
-                // requires each child's offsets "in order / increasing"
-                // (Columnar.rst lines 891-894), and Arrow C++'s ValidateFull
-                // rejects only an offset below the previous one
-                let share = cols[c].last() == Some(&**x)
-                    && match mode {
-                        1 => l.chance(0.5),
-                        2 => share_left,
+            let share_left = mode == 2 && l.chance(0.5);
+            let fill = |mode: usize, l: &mut Layout| {
+                let mut cols: Vec<Vec<Val>> = vec![vec![]; cs.len()];
+                let mut offsets = vec![];
+                let mut share_left = share_left;
+                for (i, v) in rows.iter().enumerate() {
+                    let Val::Union(t, x) = v else { unreachable!() };
+                    let c = child_of(*t);
+                    // Rows with the same value may share a child slot. The
+                    // format requires each child's offsets "in order /
+                    // increasing" (Columnar.rst lines 891-894), and Arrow
+                    // C++'s ValidateFull rejects only an offset below the
+                    // previous one
+                    let share = cols[c].last() == Some(&**x)
+                        && match mode {
+                            1 => l.chance(0.5),
+                            2 => share_left,
+                            _ => false,
+                        };
+                    if share {
+                        share_left = false;
+                        offsets.push(cols[c].len() as i32 - 1);
+                        continue;
+                    }
+                    let gap = match mode {
+                        1 => l.chance(0.2),
+                        2 => i == gap_at,
                         _ => false,
                     };
-                if share {
-                    share_left = false;
-                    offsets.push(cols[c].len() as i32 - 1);
-                    continue;
+                    if gap {
+                        cols[c].push(l.garbage(&cs[c]));
+                    }
+                    offsets.push(cols[c].len() as i32);
+                    cols[c].push((**x).clone());
                 }
-                let gap = match mode {
-                    1 => l.chance(0.2),
-                    2 => i == gap_at,
-                    _ => false,
-                };
-                if gap {
-                    cols[c].push(l.garbage(&cs[c]));
-                }
-                offsets.push(cols[c].len() as i32);
-                cols[c].push((**x).clone());
+                (cols, offsets)
+            };
+            let (mut cols, mut offsets) = fill(mode, l);
+            // Plain offsets add no garbage
+            if cs.iter().zip(&cols).any(|(ct, col)| !fits(ct, col)) {
+                (cols, offsets) = fill(0, l);
             }
             // A child may be longer than its offsets use, even when no row
             // refers to it. Some children are padded, half of them to the
@@ -3400,8 +3707,12 @@ fn build_union(
                     } else {
                         col.len() + l.range(1, 3)
                     };
+                    let used = col.len();
                     while col.len() < to {
                         col.push(l.garbage(ct));
+                    }
+                    if !fits(ct, col) {
+                        col.truncate(used);
                     }
                 }
             }

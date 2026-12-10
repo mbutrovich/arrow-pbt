@@ -22,7 +22,7 @@
 //! check("slice", || array_of(all_types()), |g| {
 //!     let a = g.build();
 //!     let v = vals(a.as_ref());
-//!     for start in 0..=a.len() {
+//!     for start in [0, a.len() / 2, a.len()] {
 //!         check_rows(&a.slice(start, a.len() - start), a.data_type(), &v[start..])?;
 //!     }
 //!     Ok(())

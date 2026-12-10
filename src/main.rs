@@ -13,7 +13,7 @@
 //! and `ARROW_PBT_PANICS=1` keeps panic messages. `ARROW_PBT_REASONS`,
 //! `ARROW_PBT_FULL` and `ARROW_PBT_NO_KNOWN` work as in `arrow_pbt::run`.
 
-use arrow_pbt::registry::ARITH_ROWS;
+use arrow_pbt::registry::{ARITH_ROWS, RUN_END_OVERFLOWS};
 use arrow_pbt::run::{env, seeded_runner, seeds};
 use arrow_pbt::{cases, coverage, generator, inventory, registry};
 use std::env::var_os;
@@ -93,6 +93,12 @@ fn cli(args: &[String]) -> Result<(), String> {
                 if seen > 0 {
                     println!(
                         "  arith: {compared} of {seen} non-null integer and decimal rows compared"
+                    );
+                }
+                let overflows = RUN_END_OVERFLOWS.load(Ordering::Relaxed);
+                if overflows > 0 {
+                    println!(
+                        "  run-end overflow: {overflows} kernel calls returned the accepted error"
                     );
                 }
             }

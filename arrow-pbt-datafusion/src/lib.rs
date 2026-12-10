@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef};
-use arrow_pbt::generator::{GeneratedArray, GeneratorType, ValueDomain, array, len};
+use arrow_pbt::generator::{GeneratedArray, GeneratorType, ValueDomain, array, len, max_len};
 use arrow_pbt::val::{check_rows, vals};
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion_common::config::ConfigOptions;
@@ -80,6 +80,10 @@ pub fn calls(signatures: &[Vec<DataType>]) -> Result<BoxedStrategy<Call>, String
         .collect::<Result<_, _>>()?;
     Ok((select(signatures), len())
         .prop_flat_map(|(types, n)| {
+            let n = types
+                .iter()
+                .map(|t| max_len(&t.nullable.1))
+                .fold(n, usize::min);
             let args: Vec<_> = types.into_iter().map(|t| t.arg(n)).collect();
             (args, Just(n))
         })

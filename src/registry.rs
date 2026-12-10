@@ -5,8 +5,8 @@ use proptest::prelude::*;
 
 use crate::cases;
 use crate::inventory::{Inputs, Sample, sample};
-pub use crate::props::ARITH_ROWS;
 use crate::props::{self, R};
+pub use crate::props::{ARITH_ROWS, RUN_END_OVERFLOWS};
 use crate::run::{Outcome, check_with, run};
 use crate::{batches, logic, numeric, order, strings, temporal};
 use std::fmt::Debug;

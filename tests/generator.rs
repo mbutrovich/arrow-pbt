@@ -410,6 +410,74 @@ fn arrays_of_a_type_and_length() {
     }
 }
 
+/// Lengths reach the default batch size of DataFusion and Comet, 8192 rows,
+/// with sizes in between as a filter or a join leaves them, and the 32768
+/// rows some Comet users configure
+#[test]
+fn lengths_reach_downstream_batch_sizes() {
+    let mut runner = TestRunner::deterministic();
+    let draws: Vec<usize> = (0..20_000)
+        .map(|_| len().new_tree(&mut runner).unwrap().current())
+        .collect();
+    for n in [8191, 8192, 8193, 32767, 32768] {
+        assert!(draws.contains(&n), "never drew {n}");
+    }
+    assert!(
+        draws
+            .iter()
+            .any(|&n| (2049..8191).contains(&n) && n != 4096),
+        "never drew a length between the batch sizes"
+    );
+    assert!(draws.iter().all(|&n| n <= 32768));
+}
+
+/// Arrays with `Int16` run ends hold up to `i16::MAX` rows, also below
+/// lists, whose children hold more rows than the parent
+#[test]
+fn int16_run_ends_at_long_lengths() {
+    let ree = |v: DataType| {
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", v, true)),
+        )
+    };
+    let list = |c: DataType| DataType::List(Arc::new(Field::new("item", c, true)));
+    // A null map row holds one default entry
+    let map = DataType::Map(
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("value", ree(DataType::Int32), true),
+            ])),
+            false,
+        )),
+        false,
+    );
+    let fsl = DataType::FixedSizeList(Arc::new(Field::new("item", ree(DataType::Int32), true)), 2);
+    let cases = [
+        (ree(DataType::Int32), 32767),
+        (list(ree(DataType::Int32)), 8192),
+        (list(list(ree(DataType::Utf8))), 8192),
+        (map.clone(), 32767),
+        (list(map), 8192),
+        (fsl, 16383),
+    ];
+    let mut runner = TestRunner::deterministic();
+    for (dt, n) in cases {
+        let t = GeneratorType::try_from(&dt).unwrap();
+        for _ in 0..8 {
+            let g = array(&t, n, ValueDomain::Arrow)
+                .new_tree(&mut runner)
+                .unwrap()
+                .current();
+            if let Err(TestCaseError::Fail(e)) = check_rows(g.build().as_ref(), &dt, &g.rows) {
+                panic!("{dt}, {n} rows, seed {}: {e}", g.seed);
+            }
+        }
+    }
+}
+
 /// Some arrays put their values at exactly arrow-rs's minimum alignment, which
 /// for these types is below their width, and none goes below it
 #[test]

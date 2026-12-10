@@ -8,6 +8,7 @@ use std::sync::Arc;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int32Array, RecordBatch, make_array, new_null_array,
 };
+use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, UnionMode};
 use proptest::test_runner::TestCaseError;
 
@@ -171,6 +172,199 @@ pub(crate) fn known_key_overflow(dt: &DataType) -> Option<TestCaseError> {
     })
 }
 
+/// The most rows an array with `Int16` run ends can hold
+const INT16_RUN_ENDS: usize = i16::MAX as usize;
+
+fn has_int16_run_ends(dt: &DataType) -> bool {
+    any_type(
+        dt,
+        &|d| matches!(d, DataType::RunEndEncoded(r, _) if r.data_type() == &DataType::Int16),
+    )
+}
+
+/// The rows row `i` of `a` adds to the largest array with `Int16` run ends
+/// inside it, counting every child row its offsets cover, nulls and gaps
+/// included, since kernels that copy offset ranges copy those too.
+/// Dictionary values count as none, since kernels copy only the keys
+fn int16_run_end_row(a: &dyn Array, i: usize) -> usize {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Int16Type, Int32Type, Int64Type};
+    if !has_int16_run_ends(a.data_type()) {
+        return 0;
+    }
+    let sum = |c: &dyn Array, rows: std::ops::Range<usize>| -> usize {
+        rows.map(|j| int16_run_end_row(c, j)).sum()
+    };
+    match a.data_type() {
+        // The physical index as `val_at` finds it
+        DataType::RunEndEncoded(r, _) => {
+            macro_rules! run {
+                ($t:ty) => {{
+                    let r = a.as_run::<$t>();
+                    let at = (r.run_ends().offset() + i) as i64;
+                    let p = r
+                        .run_ends()
+                        .values()
+                        .partition_point(|&e| i64::from(e) <= at);
+                    int16_run_end_row(r.values().as_ref(), p)
+                }};
+            }
+            match r.data_type() {
+                DataType::Int16 => run!(Int16Type).max(1),
+                DataType::Int32 => run!(Int32Type),
+                _ => run!(Int64Type),
+            }
+        }
+        DataType::List(_) => {
+            let l = a.as_list::<i32>();
+            let o = l.value_offsets();
+            sum(l.values().as_ref(), o[i] as usize..o[i + 1] as usize)
+        }
+        DataType::LargeList(_) => {
+            let l = a.as_list::<i64>();
+            let o = l.value_offsets();
+            sum(l.values().as_ref(), o[i] as usize..o[i + 1] as usize)
+        }
+        DataType::ListView(_) => {
+            let l = a.as_list_view::<i32>();
+            let (o, n) = (l.value_offsets()[i] as usize, l.value_sizes()[i] as usize);
+            sum(l.values().as_ref(), o..o + n)
+        }
+        DataType::LargeListView(_) => {
+            let l = a.as_list_view::<i64>();
+            let (o, n) = (l.value_offsets()[i] as usize, l.value_sizes()[i] as usize);
+            sum(l.values().as_ref(), o..o + n)
+        }
+        DataType::FixedSizeList(..) => {
+            let l = a.as_fixed_size_list();
+            let o = l.value_offset_at(i);
+            sum(l.values().as_ref(), o..o + l.value_length() as usize)
+        }
+        DataType::Map(..) => {
+            let m = a.as_map();
+            let o = m.value_offsets();
+            sum(m.entries(), o[i] as usize..o[i + 1] as usize)
+        }
+        DataType::Struct(_) => a
+            .as_struct()
+            .columns()
+            .iter()
+            .map(|c| int16_run_end_row(c.as_ref(), i))
+            .max()
+            .unwrap_or(0),
+        // Every sparse child has a row here, a dense one only the selected
+        DataType::Union(fs, mode) => {
+            let u = a.as_union();
+            let at = u.value_offset(i);
+            match mode {
+                UnionMode::Sparse => fs
+                    .iter()
+                    .map(|(t, _)| int16_run_end_row(u.child(t).as_ref(), at))
+                    .max()
+                    .unwrap_or(0),
+                UnionMode::Dense => int16_run_end_row(u.child(u.type_id(i)).as_ref(), at),
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The most rows an output can put in an array with `Int16` run ends when
+/// it holds row `r` of input `a` for each `(a, r)` in `rows`, and `nulls`
+/// null rows of type `dt`
+pub(crate) fn int16_run_end_rows(
+    dt: &DataType,
+    inputs: &[&dyn Array],
+    rows: impl Iterator<Item = (usize, usize)>,
+    nulls: usize,
+) -> usize {
+    if !has_int16_run_ends(dt) {
+        return 0;
+    }
+    let null = int16_run_end_row(new_null_array(dt, 1).as_ref(), 0);
+    rows.map(|(a, r)| int16_run_end_row(inputs[a], r))
+        .sum::<usize>()
+        + nulls * null
+}
+
+/// The rows of the longest array with `Int16` run ends inside `d`, counting
+/// whole child arrays
+fn int16_run_end_len(d: &ArrayData) -> usize {
+    if !has_int16_run_ends(d.data_type()) {
+        return 0;
+    }
+    let own = match d.data_type() {
+        DataType::RunEndEncoded(r, _) if r.data_type() == &DataType::Int16 => d.len(),
+        _ => 0,
+    };
+    d.child_data()
+        .iter()
+        .map(int16_run_end_len)
+        .fold(own, usize::max)
+}
+
+/// A bound like `int16_run_end_rows` for `concat` of `inputs`. `concat` of
+/// list views copies each input's whole child array, not only the ranges
+/// its rows use, so this counts whole child arrays
+pub(crate) fn int16_concat_bound(inputs: &[&dyn Array]) -> usize {
+    inputs.iter().map(|a| int16_run_end_len(&a.to_data())).sum()
+}
+
+/// Whether `e` is an error arrow-rs returns when an output would hold more
+/// rows than its `Int16` run ends allow, for an output that can: `bound`,
+/// from `int16_run_end_rows`, is above `i16::MAX`. The check is exact when
+/// the inputs hold nothing under null slots or in gaps. An error for an
+/// output below the bound is a failure, so an off-by-one in the overflow
+/// check fails the property. arrow-rs reports the overflow three ways:
+/// `concat` of run-end encoded arrays, `interleave`, and `MutableArrayData`
+/// for run-end encoded children
+pub(crate) fn run_end_overflow(e: &ArrowError, bound: usize) -> bool {
+    let overflow = match e {
+        ArrowError::RunEndIndexOverflowError => true,
+        ArrowError::ComputeError(m) => m.contains("does not fit run-end type"),
+        ArrowError::InvalidArgumentError(m) => m.contains("run end overflow"),
+        _ => false,
+    };
+    let accepted = overflow && bound > INT16_RUN_ENDS;
+    if accepted {
+        RUN_END_OVERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    accepted
+}
+
+/// Kernel calls whose run-end overflow error `run_end_overflow` accepted,
+/// for measuring how many cases end there
+pub static RUN_END_OVERFLOWS: AtomicUsize = AtomicUsize::new(0);
+
+/// The discard for the panic of `take` on an output that holds more rows
+/// than its `Int16` run ends allow. `take_run` converts each new run end with
+/// `from_usize(..).unwrap()`. Found by review of apache/arrow-rs#12477, and
+/// reached by this harness once lengths went past `i16::MAX`
+/// (apache/arrow-rs#12601)
+pub(crate) fn known_take_overflow(msg: &str, bound: usize) -> Option<TestCaseError> {
+    (msg.contains("called `Option::unwrap()` on a `None` value") && bound > INT16_RUN_ENDS).then(
+        || known("known: take panics when its output overflows Int16 run ends (apache/arrow-rs#12601)"),
+    )
+}
+
+/// The bound of `int16_run_end_rows` for `take(values, indices)`
+pub(crate) fn int16_take_bound(values: &dyn Array, indices: &Int32Array) -> usize {
+    let valid = (0..indices.len())
+        .filter(|&i| indices.is_valid(i))
+        .map(|i| (0, indices.value(i) as usize));
+    int16_run_end_rows(values.data_type(), &[values], valid, indices.null_count())
+}
+
+/// Runs a `take` whose output `bound` bounds, turning its panic on an output
+/// past what `Int16` run ends allow into the known-bug discard, and any
+/// other panic into a failure
+pub(crate) fn guarded_take<T>(bound: usize, f: impl FnOnce() -> T) -> Result<T, TestCaseError> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|p| {
+        let msg = panic_message(&*p);
+        known_take_overflow(&msg, bound).unwrap_or_else(|| fail(format!("panic: {msg}")))
+    })
+}
+
 /// Whether an array of `dt` can hold a null at its top level. A union holds
 /// one only through a child whose field may be null, and a run-end encoded
 /// array only through a values field that may be null
@@ -230,8 +424,13 @@ pub fn take((values, indices): (ArrayRef, Int32Array)) -> R {
             }
         })
         .collect();
+    let dt = values.data_type();
+    let bound = int16_take_bound(values.as_ref(), &indices);
     let run = |a: &ArrayRef| take(a.as_ref(), &indices, None);
-    let out = run(&values).map_err(|e| kernel_err(e, values.data_type(), run))?;
+    let out = match guarded_take(bound, || run(&values))? {
+        Err(e) if run_end_overflow(&e, bound) => return Ok(()),
+        r => r.map_err(|e| kernel_err(e, dt, run))?,
+    };
     check_rows(&out, values.data_type(), &expected)?;
     maximal_runs(&out)?;
     // The other entry points give the same rows
@@ -328,12 +527,15 @@ pub fn interleave((arrays, indices): Interleave) -> R {
     let expected: Vec<Val> = indices.iter().map(|&(a, r)| vs[a][r].clone()).collect();
     let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
     let dt = arrays[0].data_type();
-    let out =
-        guarded(dt, || arrow_select::interleave::interleave(&refs, &indices))?.map_err(|e| {
+    let bound = int16_run_end_rows(dt, &refs, indices.iter().copied(), 0);
+    let out = match guarded(dt, || arrow_select::interleave::interleave(&refs, &indices))? {
+        Err(e) if run_end_overflow(&e, bound) => return Ok(()),
+        r => r.map_err(|e| {
             kernel_err(e, dt, |a| {
                 arrow_select::interleave::interleave(&[a.as_ref()], &[(0, 0)])
             })
-        })?;
+        })?,
+    };
     check_rows(&out, dt, &expected)
 }
 
@@ -342,11 +544,14 @@ pub fn concat(arrays: Vec<ArrayRef>) -> R {
     let expected: Vec<Val> = arrays.iter().flat_map(|a| vals(a.as_ref())).collect();
     let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
     let dt = arrays[0].data_type();
-    let out = guarded(dt, || arrow_select::concat::concat(&refs))?.map_err(|e| {
-        kernel_err(e, dt, |a| {
-            arrow_select::concat::concat(&[a.as_ref(), a.as_ref()])
-        })
-    })?;
+    let out = match guarded(dt, || arrow_select::concat::concat(&refs))? {
+        Err(e) if run_end_overflow(&e, int16_concat_bound(&refs)) => return Ok(()),
+        r => r.map_err(|e| {
+            kernel_err(e, dt, |a| {
+                arrow_select::concat::concat(&[a.as_ref(), a.as_ref()])
+            })
+        })?,
+    };
     check_rows(&out, dt, &expected)
 }
 
@@ -757,15 +962,26 @@ pub fn law_take_take((values, i, j): (ArrayRef, Int32Array, Int32Array)) -> R {
     }
     let probe =
         |a: &ArrayRef| arrow_select::take::take(a.as_ref(), &Int32Array::from(vec![0]), None);
-    let ti = arrow_select::take::take(values.as_ref(), &i, None)
-        .map_err(|e| kernel_err(e, dt, probe))?;
-    let lhs =
-        arrow_select::take::take(ti.as_ref(), &j, None).map_err(|e| kernel_err(e, dt, probe))?;
+    // An output past what `Int16` run ends allow leaves nothing to compare
+    let take = |a: &ArrayRef, idx: &Int32Array| -> Result<Option<ArrayRef>, TestCaseError> {
+        let bound = int16_take_bound(a.as_ref(), idx);
+        match guarded_take(bound, || arrow_select::take::take(a.as_ref(), idx, None))? {
+            Err(e) if run_end_overflow(&e, bound) => Ok(None),
+            r => r.map(Some).map_err(|e| kernel_err(e, dt, probe)),
+        }
+    };
+    let Some(ti) = take(&values, &i)? else {
+        return Ok(());
+    };
+    let Some(lhs) = take(&ti, &j)? else {
+        return Ok(());
+    };
     let ij =
         arrow_select::take::take(&i, &j, None).map_err(|e| fail(format!("take(i, j): {e}")))?;
     let ij = ij.as_any().downcast_ref::<Int32Array>().unwrap();
-    let rhs = arrow_select::take::take(values.as_ref(), ij, None)
-        .map_err(|e| kernel_err(e, dt, probe))?;
+    let Some(rhs) = take(&values, ij)? else {
+        return Ok(());
+    };
     same_rows("take(take(a, i), j) vs take(a, take(i, j))", &lhs, &rhs)
 }
 
@@ -774,14 +990,16 @@ pub fn law_concat_slices((a, k, _): (ArrayRef, usize, usize)) -> R {
     check_in(a.as_ref())?;
     let dt = a.data_type();
     let (l, r) = (a.slice(0, k), a.slice(k, a.len() - k));
-    let out = guarded(dt, || {
-        arrow_select::concat::concat(&[l.as_ref(), r.as_ref()])
-    })?
-    .map_err(|e| {
-        kernel_err(e, dt, |x| {
-            arrow_select::concat::concat(&[x.as_ref(), x.as_ref()])
-        })
-    })?;
+    let parts = [l.as_ref(), r.as_ref()];
+    // An output past what `Int16` run ends allow leaves nothing to compare
+    let out = match guarded(dt, || arrow_select::concat::concat(&parts))? {
+        Err(e) if run_end_overflow(&e, int16_concat_bound(&parts)) => return Ok(()),
+        r => r.map_err(|e| {
+            kernel_err(e, dt, |x| {
+                arrow_select::concat::concat(&[x.as_ref(), x.as_ref()])
+            })
+        })?,
+    };
     same_rows("concat of slices vs whole", &out, &a)
 }
 
@@ -801,17 +1019,24 @@ pub fn law_interleave((arrays, indices): Interleave) -> R {
     arrays.iter().try_for_each(|a| check_in(a.as_ref()))?;
     let dt = arrays[0].data_type();
     let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
-    let lhs =
-        guarded(dt, || arrow_select::interleave::interleave(&refs, &indices))?.map_err(|e| {
+    // An output past what `Int16` run ends allow leaves nothing to compare
+    let bound = int16_run_end_rows(dt, &refs, indices.iter().copied(), 0);
+    let lhs = match guarded(dt, || arrow_select::interleave::interleave(&refs, &indices))? {
+        Err(e) if run_end_overflow(&e, bound) => return Ok(()),
+        r => r.map_err(|e| {
             kernel_err(e, dt, |a| {
                 arrow_select::interleave::interleave(&[a.as_ref()], &[(0, 0)])
             })
-        })?;
-    let all = guarded(dt, || arrow_select::concat::concat(&refs))?.map_err(|e| {
-        kernel_err(e, dt, |a| {
-            arrow_select::concat::concat(&[a.as_ref(), a.as_ref()])
-        })
-    })?;
+        })?,
+    };
+    let all = match guarded(dt, || arrow_select::concat::concat(&refs))? {
+        Err(e) if run_end_overflow(&e, int16_concat_bound(&refs)) => return Ok(()),
+        r => r.map_err(|e| {
+            kernel_err(e, dt, |a| {
+                arrow_select::concat::concat(&[a.as_ref(), a.as_ref()])
+            })
+        })?,
+    };
     let starts: Vec<usize> = arrays
         .iter()
         .scan(0, |acc, a| {

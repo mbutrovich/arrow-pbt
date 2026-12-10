@@ -14,7 +14,7 @@ use crate::generator::value_types;
 use crate::generator::{Domain, narrow, narrower, near_powers, spread, within};
 use crate::generator::{
     GeneratedArray, GeneratorType, ValueDomain, all_types, array, array_of, batch, build, indices,
-    len, mask, rows, schemas, seed,
+    len, mask, max_len, rows, schema_max_len, schemas, seed,
 };
 use crate::numeric::FixedPointCase;
 use crate::numeric::{DivisorCase, DivisorType};
@@ -40,7 +40,8 @@ fn same_type(k: std::ops::RangeInclusive<usize>) -> BoxedStrategy<(GeneratorType
     all_types()
         .prop_flat_map(move |t| {
             let t2 = t.clone();
-            let part = len().prop_flat_map(move |n| (rows(&t2, n), seed()));
+            let most = max_len(&t2);
+            let part = len().prop_flat_map(move |n| (rows(&t2, n.min(most)), seed()));
             (Just(t), vec(part, k.clone()))
         })
         .prop_map(|(t, parts)| {
@@ -114,7 +115,10 @@ fn record_batch(schema: SchemaRef, cols: Vec<ArrayRef>, n: usize) -> RecordBatch
 /// A batch and indices into it, as `take` draws them
 pub fn take_record_batch() -> BoxedStrategy<(RecordBatch, Int32Array)> {
     (schemas(), len())
-        .prop_flat_map(|(schema, n)| (built_batch(&schema, n), take_indices(n)))
+        .prop_flat_map(|(schema, n)| {
+            let n = n.min(schema_max_len(&schema));
+            (built_batch(&schema, n), take_indices(n))
+        })
         .boxed()
 }
 
@@ -123,7 +127,8 @@ pub fn take_record_batch() -> BoxedStrategy<(RecordBatch, Int32Array)> {
 pub fn interleave_record_batch() -> BoxedStrategy<InterleaveBatches> {
     (schemas(), prop_oneof![1 => Just(0usize), 9 => 1..=4usize])
         .prop_flat_map(|(schema, k)| {
-            let one = len().prop_flat_map(move |n| built_batch(&schema, n));
+            let most = schema_max_len(&schema);
+            let one = len().prop_flat_map(move |n| built_batch(&schema, n.min(most)));
             vec(one, k)
         })
         .prop_flat_map(|batches| {
@@ -234,7 +239,7 @@ pub fn eq() -> BoxedStrategy<(ArrayRef, ArrayRef)> {
                 let other: BoxedStrategy<Vec<Val>> = prop_oneof![
                     2 => Just(r1.clone()),
                     1 => rows(&t, n),
-                    1 => len().prop_flat_map(move |m| rows(&t2, m)),
+                    1 => len().prop_flat_map(move |m| rows(&t2, m.min(max_len(&t2)))),
                 ]
                 .boxed();
                 (Just(t), Just(r1), Just(s1), other, seed())
@@ -512,7 +517,10 @@ pub fn length() -> BoxedStrategy<ArrayRef> {
     crate::generator::ty(1)
         .prop_filter("a type length accepts", move |t| accepted(t))
         .prop_flat_map(|t| {
-            (Just(t.clone()), len()).prop_flat_map(|(t, n)| (Just(t.clone()), rows(&t, n), seed()))
+            (Just(t.clone()), len()).prop_flat_map(|(t, n)| {
+                let n = n.min(max_len(&t));
+                (Just(t.clone()), rows(&t, n), seed())
+            })
         })
         .prop_map(|(t, r, s)| build(&t, &r, s))
         .boxed()
@@ -633,6 +641,7 @@ pub fn zip() -> BoxedStrategy<(BooleanArray, ArrayRef, ArrayRef, bool, bool)> {
     let n = prop_oneof![3 => len(), 1 => select(vec![1023usize, 1024, 1025, 2048])];
     (all_types(), n)
         .prop_flat_map(|(t, n)| {
+            let n = n.min(max_len(&t));
             (
                 mask(n),
                 rows(&t, n),
@@ -655,7 +664,10 @@ pub fn zip() -> BoxedStrategy<(BooleanArray, ArrayRef, ArrayRef, bool, bool)> {
 /// scalar on either side
 pub fn merge() -> BoxedStrategy<(BooleanArray, ArrayRef, ArrayRef, bool, bool)> {
     (all_types(), len())
-        .prop_flat_map(|(t, n)| (Just(t), mask(n), any::<bool>(), any::<bool>()))
+        .prop_flat_map(|(t, n)| {
+            let n = n.min(max_len(&t));
+            (Just(t), mask(n), any::<bool>(), any::<bool>())
+        })
         .prop_flat_map(|(t, m, ts, fs)| {
             let trues = m.bits.iter().filter(|b| **b == Some(true)).count();
             let (nt, nf) = (
@@ -691,7 +703,11 @@ pub fn merge_n() -> BoxedStrategy<(Vec<ArrayRef>, Vec<Option<usize>>)> {
                 prop_oneof![1 => Just(None), 4 => (0..k).prop_map(Some)].boxed()
             };
             let p = pick.clone();
-            let rowwise = len().prop_flat_map(move |n| vec(p.clone(), n)).boxed();
+            // Room for the up to three extra rows each array may get
+            let most = max_len(&t).saturating_sub(3);
+            let rowwise = len()
+                .prop_flat_map(move |n| vec(p.clone(), n.min(most)))
+                .boxed();
             let runs = vec((pick, 1..=70usize), 0..=12)
                 .prop_map(|rs| rs.into_iter().flat_map(|(i, n)| vec![i; n]).collect())
                 .boxed();
@@ -767,6 +783,7 @@ pub fn sort_columns() -> BoxedStrategy<SortCase> {
     });
     (vec((all_types(), opts), 1..=6), len())
         .prop_flat_map(|(cols, n)| {
+            let n = cols.iter().map(|(t, _)| max_len(t)).fold(n, usize::min);
             let built: Vec<_> = cols.iter().map(|(t, _)| (rows(t, n), seed())).collect();
             let opts: Vec<_> = cols.iter().map(|(_, o)| *o).collect();
             let types: Vec<GeneratorType> = cols.into_iter().map(|(t, _)| t).collect();
@@ -857,7 +874,9 @@ pub fn coalesce() -> BoxedStrategy<CoalesceCase> {
     (types, 0..=6usize, target, biggest, at_batch)
         .prop_flat_map(|(types, k, target, biggest, at_batch)| {
             let t2 = types.clone();
+            let most = types.iter().map(max_len).min().unwrap_or(usize::MAX);
             let batch = len().prop_flat_map(move |n| {
+                let n = n.min(most);
                 let cols: Vec<_> = t2.iter().map(|t| (rows(t, n), seed())).collect();
                 let push = prop_oneof![
                     2 => Just(Push::Plain),
