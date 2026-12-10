@@ -57,7 +57,7 @@ On a machine with performance and efficiency cores, set `ARROW_PBT_THREADS` to t
 
 ## Run sizes
 
-A case costs 6.3 ms of CPU on average in a debug build, from 0.4 ms for `kleene` to 27 ms for `coalesce`. Debug builds keep Rust's overflow checks, which found two of the bugs. The binary and `cargo test` both run one property and seed per worker, so wall time is about the total CPU time divided by the workers, as long as there are more seeds than workers. A long run therefore uses many seeds rather than many cases per seed.
+A case costs 21 ms of CPU on average in a debug build, from 1.2 ms for `kleene` to 137 ms for `coalesce`. Debug builds keep Rust's overflow checks, which found two of the bugs. The binary and `cargo test` both run one property and seed per worker, so wall time is about the total CPU time divided by the workers, as long as there are more seeds than workers. A long run therefore uses many seeds rather than many cases per seed.
 
 | Use                                    | Cases per property and seed | Seeds |
 | -------------------------------------- | --------------------------- | ----- |
@@ -65,7 +65,7 @@ A case costs 6.3 ms of CPU on average in a debug build, from 0.4 ms for `kleene`
 | Checking a refactor                    | 1,000                       | 3     |
 | Nightly, or before an arrow-rs release | 1,000                       | 100   |
 
-At the average cost above, every property at the nightly size takes about 8 hours of CPU time. Most bugs appeared within 3,000 cases per property. One needed about 24,000.
+At the average cost above, every property at the nightly size takes about 28 hours of CPU time. Most bugs appeared within 3,000 cases per property. One needed about 24,000.
 
 ## Running regularly
 
