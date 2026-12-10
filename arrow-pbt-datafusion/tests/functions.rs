@@ -11,6 +11,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, Int64Array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_pbt::known::known;
 use arrow_pbt::run::{caught, check};
 use arrow_pbt::val::Val;
 use arrow_pbt_datafusion::{Arg, Call, calls, check_broadcast, check_row_by_row};
@@ -86,10 +87,10 @@ fn row(a: &Arg, i: usize) -> &Val {
     }
 }
 
-// `repeat` returns an error for a result over `i32::MAX` bytes on `Utf8` and
-// `Utf8View`, and over `u32::MAX` bytes on `LargeUtf8`, before it allocates.
-// Up to that cap it allocates the whole result, so `repeat_before` discards a
-// result over the budget before the call
+// `repeat` returns an error for a row over `i32::MAX` bytes on `Utf8` and
+// `Utf8View`, and for a row or a result over `u32::MAX` bytes on
+// `LargeUtf8`, before it allocates. Up to that cap it allocates the whole
+// result, so `repeat_before` discards a result over the budget before the call
 fn repeat_before(call: &Call) -> Result<(), TestCaseError> {
     let all_scalar = call.args.iter().all(|a| matches!(a, Arg::Scalar(_)));
     let bytes: Vec<u128> = (0..rows(call))
@@ -110,6 +111,19 @@ fn repeat_before(call: &Call) -> Result<(), TestCaseError> {
     // total is allocated. Past `i32::MAX` bytes that broadcast panics in
     // `ScalarValue::to_array_of_size` for `Utf8` (apache/datafusion#27277),
     // through `GenericByteArray::new_repeated` (apache/arrow-rs#12143)
+    // Known: on `Utf8`, `repeat` checks each row against the cap but not the
+    // total, so rows that each fit allocate the whole total and then panic
+    // in the builder. Checked before the call, since the call allocates more
+    // than 2 GB first. Found by this harness on DataFusion main at 2daebf9
+    // (apache/datafusion#27623)
+    if call.fields[0].data_type() == &DataType::Utf8
+        && total > cap
+        && bytes.iter().all(|&b| b <= cap)
+    {
+        return Err(known(
+            "known: repeat on Utf8 does not check the total output size (apache/datafusion#27623)",
+        ));
+    }
     let costly = |b: u128| b > BUDGET && b <= cap;
     let broadcast = all_scalar && total > BUDGET && bytes.iter().all(|&b| b <= cap);
     if costly(total) || broadcast || bytes.into_iter().any(costly) {
