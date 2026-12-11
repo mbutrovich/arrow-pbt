@@ -81,7 +81,7 @@ enum Literals {
 /// assert_eq!(case.operands.len(), 2);
 /// let columns = case.operands.iter().filter(|o| matches!(o, Operand::Column)).count();
 /// assert!(case.batches.iter().all(|b| b.schema.fields().len() == columns));
-/// assert!(exprs(&[vec![DataType::Float16]]).is_err());
+/// assert!(exprs(&[vec![DataType::Decimal128(0, 0)]]).is_err());
 /// ```
 pub fn exprs(signatures: &[Vec<DataType>]) -> Result<BoxedStrategy<ExprCase>, String> {
     if signatures.is_empty() {

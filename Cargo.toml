@@ -84,6 +84,8 @@ arrow-schema.workspace = true
 arrow-select.workspace = true
 arrow-string.workspace = true
 proptest.workspace = true
+# Same declaration as arrow-rs/arrow-buffer/Cargo.toml
+half = { version = "2.1", default-features = false }
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"

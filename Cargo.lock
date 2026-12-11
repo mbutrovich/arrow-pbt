@@ -227,6 +227,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "arrow-string",
+ "half",
  "num-bigint 0.4.8",
  "num-integer",
  "num-traits",

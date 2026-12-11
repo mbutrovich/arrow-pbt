@@ -22,6 +22,7 @@ use arrow_array::{
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_data::{ArrayData, BufferSpec, layout};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, UnionFields, UnionMode};
+use half::f16;
 use num_bigint::{BigInt, Sign};
 use num_traits::{Signed, ToPrimitive, Zero};
 use proptest::collection::{SizeRange, vec};
@@ -32,7 +33,7 @@ use proptest::test_runner::TestRunner;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
-use crate::props::leaf_cmp;
+use crate::props::{f16_of_f64, leaf_cmp};
 use crate::types::{self, any_type};
 use crate::val::Val;
 use arrow_array::Int16Array;
@@ -201,10 +202,10 @@ impl GeneratorType {
 ///
 /// # Errors
 ///
-/// A type the generator cannot build, such as `Float16`, a type arrow-rs
-/// rejects, such as `Time32(Microsecond)`, a non-nullable field of type
-/// `Null`, which has no valid rows, or a union with no fields at the top
-/// level, which has no rows at all
+/// A type arrow-rs rejects, such as `Time32(Microsecond)`, map keys the
+/// generator cannot build, a non-nullable field of type `Null`, which has no
+/// valid rows, or a union with no fields at the top level, which has no rows
+/// at all
 ///
 /// # Example
 ///
@@ -225,7 +226,7 @@ impl GeneratorType {
 /// let mut runner = TestRunner::deterministic();
 /// let r = rows(&t, 10).new_tree(&mut runner).unwrap().current();
 /// assert_eq!(build(&t, &r, 1).data_type(), &dt);
-/// assert!(GeneratorType::try_from(&DataType::Float16).is_err());
+/// assert!(GeneratorType::try_from(&DataType::Decimal128(0, 0)).is_err());
 /// ```
 impl TryFrom<&DataType> for GeneratorType {
     type Error = String;
@@ -311,6 +312,7 @@ fn convert(dt: &DataType) -> Result<GeneratorType, String> {
         | DataType::UInt16
         | DataType::UInt32
         | DataType::UInt64
+        | DataType::Float16
         | DataType::Float32
         | DataType::Float64
         | DataType::Date32
@@ -530,6 +532,7 @@ pub(crate) fn value_types() -> Vec<DataType> {
         DataType::UInt16,
         DataType::UInt32,
         DataType::UInt64,
+        DataType::Float16,
         DataType::Float32,
         DataType::Float64,
         DataType::Decimal32(9, 2),
@@ -610,6 +613,27 @@ pub(crate) fn prim_value(dt: &DataType) -> BoxedStrategy<Vec<u8>> {
                 v.extend([(1i128 << b) - 1, (1i128 << (b - 1)), (1i128 << (b - 1)) - 1]);
             }
             pick(v)
+        }
+        DataType::Float16 => {
+            let specials: Vec<u16> = [
+                f16::ZERO,
+                f16::NEG_ZERO,
+                f16::ONE,
+                f16::NEG_ONE,
+                f16::INFINITY,
+                f16::NEG_INFINITY,
+                f16::MIN,
+                f16::MAX,
+                f16::MIN_POSITIVE,
+                f16::EPSILON,
+            ]
+            .iter()
+            .map(|f| f.to_bits())
+            .chain([f16::NAN.to_bits(), 0x7E01, 0xFE00, 1, 0x8001])
+            .collect();
+            prop_oneof![3 => select(specials), 2 => any::<u16>()]
+                .prop_map(|b| b.to_le_bytes().to_vec())
+                .boxed()
         }
         DataType::Float32 => {
             let specials: Vec<u32> = [
@@ -955,7 +979,7 @@ fn domain(t: &GeneratorType) -> Option<Domain> {
 fn is_float(t: &GeneratorType) -> bool {
     matches!(
         t,
-        GeneratorType::Prim(DataType::Float32 | DataType::Float64)
+        GeneratorType::Prim(DataType::Float16 | DataType::Float32 | DataType::Float64)
     )
 }
 
@@ -1080,15 +1104,29 @@ fn int_val(t: &GeneratorType, v: &BigInt) -> Val {
     }
 }
 
+/// The largest finite value and the smallest positive normal value of a
+/// float type
+fn float_limits(t: &GeneratorType) -> (f64, f64) {
+    match t {
+        GeneratorType::Prim(DataType::Float16) => (f16::MAX.into(), f16::MIN_POSITIVE.into()),
+        GeneratorType::Prim(DataType::Float32) => (f32::MAX.into(), f32::MIN_POSITIVE.into()),
+        _ => (f64::MAX, f64::MIN_POSITIVE),
+    }
+}
+
 fn float_val(t: &GeneratorType, x: f64) -> Val {
     match t {
+        GeneratorType::Prim(DataType::Float16) => Val::Raw(f16_of_f64(x).to_le_bytes().to_vec()),
         GeneratorType::Prim(DataType::Float32) => Val::Raw((x as f32).to_le_bytes().to_vec()),
         _ => Val::Raw(x.to_le_bytes().to_vec()),
     }
 }
 
 fn regime(t: &GeneratorType) -> BoxedStrategy<Regime> {
-    let widths = if is_float(t) {
+    let widths = if matches!(t, GeneratorType::Prim(DataType::Float16)) {
+        // Integers of 32 bits overflow `f16`
+        vec![8, 16]
+    } else if is_float(t) {
         vec![8, 16, 32]
     } else {
         domain(t).map(|d| narrower(&d)).unwrap_or_default()
@@ -1116,9 +1154,13 @@ fn regime_value(t: &GeneratorType, r: Regime) -> BoxedStrategy<Val> {
             Regime::Narrow(b) | Regime::PastNarrow(b) => integral(b)
                 .prop_map(move |x| float_val(&t, x as f64))
                 .boxed(),
-            Regime::NearPowers => select(float_near_powers())
-                .prop_map(move |x| float_val(&t, x))
-                .boxed(),
+            Regime::NearPowers => {
+                let (max, min_positive) = float_limits(&t);
+                let mut xs = float_near_powers();
+                xs.retain(|x| !x.is_finite() || x.abs() <= max);
+                xs.extend([max, -max, min_positive]);
+                select(xs).prop_map(move |x| float_val(&t, x)).boxed()
+            }
             Regime::Outlier => integral(8)
                 .prop_map(move |x| float_val(&t, x as f64))
                 .boxed(),
@@ -1143,14 +1185,10 @@ fn odd_value(t: &GeneratorType, r: Regime) -> Option<BoxedStrategy<Val>> {
             Regime::PastNarrow(b) => {
                 vec![2f64.powi(b as i32 - 1), -(2f64.powi(b as i32 - 1)) - 1.0]
             }
-            Regime::Outlier => vec![
-                f64::NAN,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                -0.0,
-                f64::MAX,
-                f64::MIN,
-            ],
+            Regime::Outlier => {
+                let (max, _) = float_limits(&t);
+                vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, max, -max]
+            }
             _ => return None,
         };
         return Some(select(xs).prop_map(move |x| float_val(&t, x)).boxed());
@@ -2159,7 +2197,8 @@ pub fn schemas() -> BoxedStrategy<SchemaRef> {
 ///
 /// # Errors
 ///
-/// When the generator cannot build the type of a field, such as `Float16`
+/// When the generator cannot build the type of a field, such as a type
+/// arrow-rs rejects
 ///
 /// # Panics
 ///
@@ -2195,7 +2234,8 @@ pub fn batch(
 ///
 /// # Errors
 ///
-/// When the generator cannot build the type of a field, such as `Float16`
+/// When the generator cannot build the type of a field, such as a type
+/// arrow-rs rejects
 ///
 /// # Example
 ///
@@ -2279,6 +2319,7 @@ fn batch_of(
 pub fn value_pool(ty: &GeneratorType) -> BoxedStrategy<Vec<Val>> {
     let raw = |b: &[u8]| Val::Raw(b.to_vec());
     let specials = match ty.data_type() {
+        DataType::Float16 => [f16::NAN, f16::NEG_ZERO, f16::ZERO].map(|x| raw(&x.to_le_bytes())),
         DataType::Float32 => [f32::NAN, -0.0, 0.0].map(|x| raw(&x.to_le_bytes())),
         DataType::Float64 => [f64::NAN, -0.0, 0.0].map(|x| raw(&x.to_le_bytes())),
         _ => return vec(val(ty), 1..=8).boxed(),

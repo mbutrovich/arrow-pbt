@@ -10,6 +10,7 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
+use half::f16;
 use proptest::test_runner::TestCaseError;
 
 use crate::spec;
@@ -158,7 +159,8 @@ pub(crate) fn val_at(a: &dyn Array, i: usize) -> Val {
 }
 
 impl Val {
-    /// A `Float32` or `Float64` value as `f64`, which holds every `f32` exactly
+    /// A `Float16`, `Float32` or `Float64` value as `f64`, which holds every
+    /// `f16` and `f32` exactly
     ///
     /// # Example
     ///
@@ -168,6 +170,7 @@ impl Val {
     /// ```
     pub fn as_f64(&self) -> f64 {
         match self {
+            Val::Raw(b) if b.len() == 2 => f16::from_le_bytes(b[..].try_into().unwrap()).into(),
             Val::Raw(b) if b.len() == 4 => f64::from(f32::from_le_bytes(b[..].try_into().unwrap())),
             Val::Raw(b) => f64::from_le_bytes(b[..].try_into().unwrap()),
             v => panic!("not a float: {v:?}"),

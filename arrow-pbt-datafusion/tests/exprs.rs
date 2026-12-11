@@ -394,6 +394,6 @@ fn finds_broken_expressions() {
 /// A schema whose type the generator cannot build is an error
 #[test]
 fn exprs_of_an_unsupported_type() {
-    assert!(exprs(&[vec![DataType::Float16]]).is_err());
+    assert!(exprs(&[vec![DataType::Decimal128(0, 0)]]).is_err());
     assert!(exprs(&[]).is_err());
 }

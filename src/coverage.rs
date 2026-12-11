@@ -482,7 +482,7 @@ pub fn numeric_features(a: &dyn Array, out: &mut BTreeSet<&'static str>) {
         {
             out.insert("numeric: one limit of the type among small values");
         }
-    } else if matches!(dt, DataType::Float32 | DataType::Float64) {
+    } else if dt.is_floating() {
         let v: Vec<f64> = valid.iter().map(|&i| val_at(a, i).as_f64()).collect();
         if v.iter()
             .all(|x| x.fract() == 0.0 && x.abs() < 2f64.powi(31))

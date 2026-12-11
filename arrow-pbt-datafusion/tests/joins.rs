@@ -729,6 +729,6 @@ fn finds_a_probe_side_that_reads_ahead() {
 /// A key type the generator cannot build, or no key types, is an error
 #[test]
 fn joins_of_an_unsupported_type() {
-    assert!(joins(&[DataType::Float16]).is_err());
+    assert!(joins(&[DataType::Decimal128(0, 0)]).is_err());
     assert!(joins(&[]).is_err());
 }

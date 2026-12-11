@@ -11,7 +11,7 @@ use proptest::sample::select;
 
 use crate::batches::{CoalesceCase, InterleaveBatches};
 use crate::generator::value_types;
-use crate::generator::{Domain, narrow, narrower, near_powers, spread, within};
+use crate::generator::{Domain, domain_of, narrow, narrower, near_powers, spread, within};
 use crate::generator::{
     GeneratedArray, GeneratorType, ValueDomain, all_types, array, array_of, batch, build, indices,
     len, mask, max_len, rows, schema_max_len, schemas, seed,
@@ -19,7 +19,7 @@ use crate::generator::{
 use crate::numeric::FixedPointCase;
 use crate::numeric::{DivisorCase, DivisorType};
 use crate::order::SortCase;
-use crate::props::{Interleave, Operands};
+use crate::props::{Interleave, Operands, as_val, decimal_scale, pow10};
 use crate::temporal::IntervalScaleCase;
 use crate::temporal::TemporalCase;
 use crate::temporal::TemporalCastCase;
@@ -30,8 +30,9 @@ use arrow_array::RecordBatchOptions;
 use arrow_schema::DataType;
 use arrow_schema::SchemaRef;
 use arrow_schema::SortOptions;
+use half::f16;
 use num_bigint::BigInt;
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 use proptest::sample::Index;
 use std::mem::discriminant;
 
@@ -453,9 +454,111 @@ pub fn cast() -> BoxedStrategy<(ArrayRef, DataType, bool)> {
     )
         .prop_flat_map(|(from, to, n, safe)| {
             let t = leaf(&from);
-            (Just(t.clone()), rows(&t, n), seed(), Just(to), Just(safe))
+            let r = to_f16_rows(&t, &to, n);
+            (Just(t.clone()), r, seed(), Just(to), Just(safe))
         })
         .prop_map(|(t, r, s, to, safe)| (build(&t, &r, s), to, safe))
+        .boxed()
+}
+
+/// `n` rows of `t`. For a cast to `Float16` from another type, each valid
+/// row is half the time a value at or next to an `f16` midpoint instead
+fn to_f16_rows(t: &GeneratorType, to: &DataType, n: usize) -> BoxedStrategy<Vec<Val>> {
+    let from = t.data_type();
+    if *to != DataType::Float16 || from == DataType::Float16 {
+        return rows(t, n);
+    }
+    (
+        rows(t, n),
+        vec((any::<bool>(), near_f16_midpoint(&from)), n),
+    )
+        .prop_map(|(rows, near)| {
+            rows.into_iter()
+                .zip(near)
+                .map(|(r, (swap, v))| if swap && r != Val::Null { v } else { r })
+                .collect()
+        })
+        .boxed()
+}
+
+/// A value of `dt`, a numeric or text type other than `Float16`, at the
+/// midpoint of two adjacent finite `f16` values or of the largest and the
+/// overflow, or next to it, where a cast that rounds twice can pick the wrong
+/// neighbor. Integers and decimals step by one unit of `dt`, floats by one
+/// ulp of `dt`, and text by one in a digit past the midpoint's exact decimal
+/// expansion
+fn near_f16_midpoint(dt: &DataType) -> BoxedStrategy<Val> {
+    let dt = dt.clone();
+    let scale = decimal_scale(&dt);
+    // The largest unscaled value of an integer or decimal type, and the
+    // magnitude it stands for
+    let top = match dt {
+        DataType::Decimal32(p, _)
+        | DataType::Decimal64(p, _)
+        | DataType::Decimal128(p, _)
+        | DataType::Decimal256(p, _) => Some(pow10(p as i32) - BigInt::from(1)),
+        ref d if d.is_integer() => domain_of(d).map(|d| d.hi),
+        _ => None,
+    };
+    let max = top
+        .as_ref()
+        .map(|t| t.to_f64().unwrap() * 10f64.powi(-scale.unwrap_or(0)));
+    // The neighbor above `f16` bits `b`. Above the largest finite value it
+    // is 65536, the first value that rounds to infinity
+    let upper = |b: u16| {
+        if b == 0x7BFF {
+            65536.0
+        } else {
+            f16::from_bits(b + 1).to_f64()
+        }
+    };
+    // Midpoints whose upper neighbor `dt` holds
+    let count = max.map_or(0x7C00, |m| {
+        (0..0x7C00u16).take_while(|&b| upper(b) <= m).count() as u16
+    });
+    let unsigned = dt.is_unsigned_integer();
+    (0..count.max(1), any::<bool>(), -1..=1i32)
+        .prop_map(move |(b, neg, e)| {
+            let neg = neg && !unsigned;
+            let (lo, hi) = (f16::from_bits(b).to_f64(), upper(b));
+            // The midpoint is m / 2^25. Every finite f16 is a multiple of
+            // 2^-24, so m is an integer
+            let m = BigInt::from(((lo + hi) * 2f64.powi(24)) as i64);
+            let signed = |v: BigInt| if neg { -v } else { v };
+            match &dt {
+                DataType::Float32 => {
+                    let x = lo.midpoint(hi) as f32;
+                    let x = f32::from_bits(x.to_bits().wrapping_add_signed(e));
+                    Val::Raw((if neg { -x } else { x }).to_le_bytes().to_vec())
+                }
+                DataType::Float64 => {
+                    let x = lo.midpoint(hi);
+                    let x = f64::from_bits(x.to_bits().wrapping_add_signed(e.into()));
+                    Val::Raw((if neg { -x } else { x }).to_le_bytes().to_vec())
+                }
+                d if d.is_integer() || scale.is_some() => {
+                    // m / 2^25 at the type's scale, rounded, then stepped
+                    let s = scale.unwrap_or(0);
+                    let (n, den) = if s >= 0 {
+                        (&m * pow10(s), BigInt::from(1) << 25u32)
+                    } else {
+                        (m.clone(), (BigInt::from(1) << 25u32) * pow10(-s))
+                    };
+                    let v = (BigInt::from(2) * n + &den) / (BigInt::from(2) * den) + e;
+                    // `top` is set for every integer and decimal type
+                    let v = v.clamp(BigInt::zero(), top.clone().unwrap());
+                    as_val(&dt, &signed(v))
+                }
+                _ => {
+                    // m / 2^25 = m * 5^25 / 10^25, written with 40 fraction
+                    // digits so that one more or less steps by 10^-40
+                    let digits = (m * BigInt::from(5).pow(25u32) * pow10(15) + e).to_string();
+                    let digits = format!("{digits:0>41}");
+                    let (int, frac) = digits.split_at(digits.len() - 40);
+                    Val::Str(format!("{}{int}.{frac}", if neg { "-" } else { "" }))
+                }
+            }
+        })
         .boxed()
 }
 
@@ -628,7 +731,8 @@ pub fn cast_text() -> BoxedStrategy<(ArrayRef, DataType, bool)> {
         .prop_flat_map(|(num, txt, to_text, n, safe)| {
             let (from, to) = if to_text { (num, txt) } else { (txt, num) };
             let t = leaf(&from);
-            (Just(t.clone()), rows(&t, n), seed(), Just(to), Just(safe))
+            let r = to_f16_rows(&t, &to, n);
+            (Just(t.clone()), r, seed(), Just(to), Just(safe))
         })
         .prop_map(|(t, r, s, to, safe)| (build(&t, &r, s), to, safe))
         .boxed()

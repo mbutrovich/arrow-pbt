@@ -1181,6 +1181,8 @@ pub fn leaf_cmp(dt: &DataType, a: &Val, b: &Val) -> Ordering {
         (Val::Str(x), Val::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Val::Bytes(x), Val::Bytes(y)) => x.cmp(y),
         (Val::Raw(x), Val::Raw(y)) => match value_type(dt) {
+            Float16 => f16::from_le_bytes(x[..].try_into().unwrap())
+                .total_cmp(&f16::from_le_bytes(y[..].try_into().unwrap())),
             Float32 => f32::from_le_bytes(x[..].try_into().unwrap())
                 .total_cmp(&f32::from_le_bytes(y[..].try_into().unwrap())),
             Float64 => f64::from_le_bytes(x[..].try_into().unwrap())
@@ -1365,7 +1367,9 @@ use arrow_array::Datum;
 use arrow_array::Scalar;
 use arrow_array::ffi::from_ffi;
 use arrow_array::ffi::to_ffi;
+use half::f16;
 use num_bigint::{BigInt, Sign};
+use num_integer::Integer;
 use num_traits::pow;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::cmp::Ordering;
@@ -1618,7 +1622,7 @@ pub fn arith((x, y, operands): (ArrayRef, ArrayRef, Operands)) -> R {
         ("div", numeric::div),
         ("rem", numeric::rem),
     ];
-    let float = matches!(lt, DataType::Float32 | DataType::Float64);
+    let float = lt.is_floating();
     // `op` on rows `i..i + len`, or on the scalar's row
     let call = |op: Op, i: usize, len: usize| {
         let (xs, ys) = (x.slice(i, len), y.slice(i, len));
@@ -1670,6 +1674,13 @@ pub fn arith((x, y, operands): (ArrayRef, ArrayRef, Operands)) -> R {
                             _ => a % b,
                         };
                         same_float(g.as_f64(), f64::from(v))
+                    }
+                    // Float16 inputs are exact in `f64`, where `+`, `-`, `*` and
+                    // `%` are exact too. Rounding `/` to `f64` first doesn't
+                    // change its nearest `f16`, as the test
+                    // `f16_quotient_rounds_once_through_f64` checks
+                    (Some(w), g) if lt == DataType::Float16 => {
+                        same_float(g.as_f64(), f16_of_f64(*w).to_f64())
                     }
                     (Some(w), g) => same_float(g.as_f64(), *w),
                     _ => false,
@@ -1819,6 +1830,119 @@ pub fn arith((x, y, operands): (ArrayRef, ArrayRef, Operands)) -> R {
 
 // ---------------------------------------------------------------- casts
 
+/// `num / den` rounded to the nearest `f16`, ties to even, with infinity
+/// past the largest finite value and a zero of the value's sign below the
+/// smallest subnormal. Computed exactly, because `half`'s `from_f64` goes
+/// through `f32` on x86 with F16C and drops low bits in its fallback
+/// (apache/arrow-rs#12626)
+///
+/// # Panics
+///
+/// When `den` is not positive
+pub(crate) fn f16_nearest(num: &BigInt, den: &BigInt) -> f16 {
+    assert!(den.is_positive(), "denominator {den}");
+    let a = num.abs();
+    if a.is_zero() {
+        return f16::ZERO;
+    }
+    // e = floor(log2(a / den))
+    let mut e = a.bits() as i64 - den.bits() as i64;
+    let below = if e >= 0 {
+        a < (den << e)
+    } else {
+        (&a << -e) < *den
+    };
+    if below {
+        e -= 1;
+    }
+    // The ulp at e: 10 fraction bits, and no smaller than the subnormals'
+    let k = (e - 10).max(-24);
+    let (n, d) = if k >= 0 {
+        (a, den << k)
+    } else {
+        (a << -k, den.clone())
+    };
+    let (mut q, r) = n.div_rem(&d);
+    let twice = BigInt::from(2) * r;
+    if twice > d || (twice == d && q.is_odd()) {
+        q += 1;
+    }
+    // q * 2^k, exact in `f64`. Past 65504 it rounds to 65536 or more
+    let x = q.to_f64().unwrap() * f64::from_bits(((1023 + k) as u64) << 52);
+    let h = if x > 65504.0 {
+        f16::INFINITY
+    } else {
+        f16::from_f64(x)
+    };
+    if num.is_negative() { -h } else { h }
+}
+
+/// `x` as an exact `num / den`, for a finite `x`
+fn f64_ratio(x: f64) -> (BigInt, BigInt) {
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i64;
+    let frac = bits & ((1 << 52) - 1);
+    // Subnormals have no implicit bit and the exponent of the smallest normal
+    let (m, e) = if exp == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1 << 52), exp - 1075)
+    };
+    let m = if x.is_sign_negative() {
+        -BigInt::from(m)
+    } else {
+        BigInt::from(m)
+    };
+    let one = BigInt::from(1);
+    if e >= 0 {
+        (m << e, one)
+    } else {
+        (m, one << -e)
+    }
+}
+
+/// `x` rounded to the nearest `f16`, ties to even. NaN and the infinities
+/// keep their sign, and so does a zero
+pub(crate) fn f16_of_f64(x: f64) -> f16 {
+    if x.is_nan() {
+        return if x.is_sign_negative() {
+            -f16::NAN
+        } else {
+            f16::NAN
+        };
+    }
+    if x.is_infinite() || x == 0.0 {
+        // Both convert exactly on every path of `from_f64`
+        return f16::from_f64(x);
+    }
+    let (n, d) = f64_ratio(x);
+    f16_nearest(&n, &d)
+}
+
+/// Whether `got` is the neighbor of the nearest `f16` to `num / den` that
+/// rounding twice gives: the two are adjacent and `num / den` is within
+/// 2^-9 of an ulp of their midpoint. Rounding through `f32` or through the
+/// 20 fraction bits that `half`'s fallback keeps fails only there
+pub(crate) fn f16_double_rounded(num: &BigInt, den: &BigInt, got: f16) -> bool {
+    let want = f16_nearest(num, den);
+    if !got.is_finite() || !want.is_finite() || got == want {
+        return false;
+    }
+    // Adjacent: the same sign bit, and magnitudes one apart
+    if got.is_sign_negative() != want.is_sign_negative()
+        || got.to_bits().abs_diff(want.to_bits()) != 1
+    {
+        return false;
+    }
+    let (g, w) = (got.to_f64(), want.to_f64());
+    // Every finite f16 is a multiple of 2^-24
+    let scaled = |v: f64| BigInt::from((v * 2f64.powi(24)) as i64);
+    let (g, w) = (scaled(g), scaled(w));
+    // |num / den - (g + w) / 2^25| < |w - g| / 2^24 / 2^9, times 2^25 * den
+    let diff = (num << 25u32) - (&g + &w) * den;
+    diff.abs() << 9u32 < BigInt::from(2) * (w - g).abs() * den
+}
+
 /// A non-null numeric value as an exact rational `n / 10^scale`, or a float
 enum Num {
     Exact(BigInt, i32),
@@ -1827,7 +1951,7 @@ enum Num {
 
 fn num(dt: &DataType, v: &Val) -> Num {
     match (dt, v) {
-        (DataType::Float32 | DataType::Float64, v) => Num::Float(v.as_f64()),
+        (dt, v) if dt.is_floating() => Num::Float(v.as_f64()),
         (dt, v) => Num::Exact(big(dt, v), decimal_scale(dt).unwrap_or(0)),
     }
 }
@@ -1849,12 +1973,13 @@ fn cast_reference(to: &DataType, x: Num) -> Result<Option<Val>, ()> {
     use DataType::*;
     let float_val = |f: f64| -> Val {
         match to {
+            Float16 => Val::Raw(f16_of_f64(f).to_le_bytes().to_vec()),
             Float32 => Val::Raw((f as f32).to_le_bytes().to_vec()),
             _ => Val::Raw(f.to_le_bytes().to_vec()),
         }
     };
     match (x, to) {
-        (Num::Float(f), Float32 | Float64) => Ok(Some(float_val(f))),
+        (Num::Float(f), Float16 | Float32 | Float64) => Ok(Some(float_val(f))),
         (Num::Float(_), Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..)) => Err(()),
         (Num::Float(f), t) => {
             if f.is_nan() || f.is_infinite() {
@@ -1867,6 +1992,14 @@ fn cast_reference(to: &DataType, x: Num) -> Result<Option<Val>, ()> {
                 return Ok(None);
             }
             Ok(Some(as_val(t, &v)))
+        }
+        (Num::Exact(n, s), Float16) => {
+            let (n, d) = if s >= 0 {
+                (n, pow10(s))
+            } else {
+                (n * pow10(-s), BigInt::from(1))
+            };
+            Ok(Some(Val::Raw(f16_nearest(&n, &d).to_le_bytes().to_vec())))
         }
         (Num::Exact(n, s), Float32 | Float64) => {
             // Correctly rounded: parse the decimal's own text
@@ -1992,7 +2125,7 @@ pub fn cast_prop((x, to, safe): (ArrayRef, DataType, bool)) -> R {
             let got = vals(out.as_ref());
             // Floats: equal bits, or both NaN
             let same = |g: &Val, e: &Val| match (g, e, &to) {
-                (Val::Raw(_), Val::Raw(_), DataType::Float32 | DataType::Float64) => {
+                (Val::Raw(_), Val::Raw(_), t) if t.is_floating() => {
                     same_float(g.as_f64(), e.as_f64())
                 }
                 (g, e, _) => g == e,
@@ -2000,7 +2133,43 @@ pub fn cast_prop((x, to, safe): (ArrayRef, DataType, bool)) -> R {
             if got.len() != expected.len() {
                 return Err(ctx(format!("len {} != {}", got.len(), expected.len())));
             }
-            if let Some(i) = (0..got.len()).find(|&i| !open[i] && !same(&got[i], &expected[i])) {
+            let wrong: Vec<usize> = (0..got.len())
+                .filter(|&i| !open[i] && !same(&got[i], &expected[i]))
+                .collect();
+            // Known: casts to Float16 that round twice, from decimals through
+            // `f64` and `half`'s `from_f64` (apache/arrow-rs#12626), and from
+            // Float64 through `f32` (apache/arrow-rs#12475, fixed by
+            // apache/arrow-rs#12476 after this crate's arrow-rs commit). Found
+            // by reading the code, and checked by this property on main at
+            // 957bfbb2be
+            let double_rounded = |i: usize| {
+                let Val::Raw(b) = &got[i] else {
+                    return false;
+                };
+                let got = f16::from_le_bytes(b[..].try_into().unwrap());
+                let (n, d) = match num(&from, &v[i]) {
+                    Num::Exact(n, s) if s >= 0 => (n, pow10(s)),
+                    Num::Exact(n, s) => (n * pow10(-s), BigInt::from(1)),
+                    Num::Float(f) if f.is_finite() => f64_ratio(f),
+                    Num::Float(_) => return false,
+                };
+                f16_double_rounded(&n, &d, got)
+            };
+            let issue = match from {
+                DataType::Float64 => Some("apache/arrow-rs#12475"),
+                ref f if is_dec(f) => Some("apache/arrow-rs#12626"),
+                _ => None,
+            };
+            if let Some(issue) = issue
+                && to == DataType::Float16
+                && !wrong.is_empty()
+                && wrong.iter().all(|&i| double_rounded(i))
+            {
+                return Err(known(format!(
+                    "known: {from} to Float16 rounds twice ({issue})"
+                )));
+            }
+            if let Some(&i) = wrong.first() {
                 return Err(ctx(format!(
                     "row {i}: {:?} gave {:?}, expected {:?}",
                     v[i], got[i], expected[i]
@@ -2011,5 +2180,126 @@ pub fn cast_prop((x, to, safe): (ArrayRef, DataType, bool)) -> R {
                 .map_err(|e| ctx(format!("invalid output: {e}")))?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use half::f16;
+    use num_bigint::BigInt;
+
+    use super::{f16_double_rounded, f16_nearest, f16_of_f64, f64_ratio};
+
+    /// `m * 10^e` as `num / den`
+    fn decimal(m: i128, e: i32) -> (BigInt, BigInt) {
+        let p = BigInt::from(10).pow(e.unsigned_abs());
+        if e >= 0 {
+            (BigInt::from(m) * p, BigInt::from(1))
+        } else {
+            (BigInt::from(m), p)
+        }
+    }
+
+    /// Every finite `f16` is its own nearest, and each midpoint between
+    /// neighbors rounds to the even one, and a hair either side to the
+    /// nearer one
+    #[test]
+    fn f16_nearest_is_exact() {
+        for bits in 0..0x7C00u16 {
+            let h = f16::from_bits(bits);
+            let (n, d) = f64_ratio(h.to_f64());
+            assert_eq!(f16_nearest(&n, &d), h, "{bits:#06x}");
+            assert_eq!(f16_nearest(&-n, &d), -h, "-{bits:#06x}");
+            if bits == 0x7BFF {
+                continue;
+            }
+            let next = f16::from_bits(bits + 1);
+            // The midpoint times 2^25 is an integer
+            let mid = BigInt::from(((h.to_f64() + next.to_f64()) * 2f64.powi(24)) as i64);
+            let den = BigInt::from(1) << 25u32;
+            let even = if bits % 2 == 0 { h } else { next };
+            assert_eq!(f16_nearest(&mid, &den), even, "midpoint above {bits:#06x}");
+            let (m, d) = (&mid * 1000, &den * 1000);
+            assert_eq!(f16_nearest(&(&m - 1), &d), h, "below midpoint {bits:#06x}");
+            assert_eq!(
+                f16_nearest(&(&m + 1), &d),
+                next,
+                "above midpoint {bits:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn f16_nearest_limits() {
+        let one = BigInt::from(1);
+        let (n, d) = (BigInt::from(65520), one.clone());
+        assert_eq!(f16_nearest(&n, &d), f16::INFINITY);
+        assert_eq!(f16_nearest(&(n * 10 - 1), &(d * 10)), f16::MAX);
+        // Half the smallest subnormal rounds to even, zero, and above it up
+        assert_eq!(f16_nearest(&one, &(&one << 25u32)), f16::ZERO);
+        assert_eq!(
+            f16_nearest(&BigInt::from(3), &(&one << 26u32)),
+            f16::from_bits(1)
+        );
+        assert_eq!(
+            f16_nearest(&-one.clone(), &(&one << 30u32)).to_bits(),
+            0x8000
+        );
+        assert!(f16_of_f64(f64::NAN).is_nan());
+        assert_eq!(f16_of_f64(-0.0).to_bits(), 0x8000);
+        assert_eq!(f16_of_f64(f64::NEG_INFINITY), f16::NEG_INFINITY);
+        assert_eq!(f16_of_f64(1e300), f16::INFINITY);
+    }
+
+    /// The `f64` quotient of two `f16` values rounds to the same `f16` as the
+    /// exact quotient, which the `arith` model relies on
+    #[test]
+    fn f16_quotient_rounds_once_through_f64() {
+        let finite = (0..0x7C00u16).step_by(13).map(f16::from_bits);
+        for a in finite.clone() {
+            for b in finite.clone().filter(|b| b.to_f64() != 0.0) {
+                let (an, ad) = f64_ratio(a.to_f64());
+                let (bn, bd) = f64_ratio(b.to_f64());
+                let exact = f16_nearest(&(an * &bd), &(ad * bn));
+                let through = f16_of_f64(a.to_f64() / b.to_f64());
+                assert_eq!(through.to_bits(), exact.to_bits(), "{a} / {b}");
+            }
+        }
+    }
+
+    /// The examples of apache/arrow-rs#12625 and apache/arrow-rs#12626,
+    /// whose values are just above an f16 midpoint
+    #[test]
+    fn f16_nearest_issue_examples() {
+        let cases = [
+            (decimal(100048829, -8), 0x3C01),
+            (decimal(10004882812500000000000000000000000001, -37), 0x3C01),
+            (
+                (
+                    "1000488281250000000001".parse().unwrap(),
+                    BigInt::from(10).pow(21),
+                ),
+                0x3C01,
+            ),
+            (
+                (
+                    "1490116119384765625000000000001".parse().unwrap(),
+                    BigInt::from(10).pow(37),
+                ),
+                0x0003,
+            ),
+        ];
+        for ((n, d), bits) in cases {
+            assert_eq!(f16_nearest(&n, &d).to_bits(), bits, "{n} / {d}");
+            // The wrong answers the issues report are double rounding
+            let low = f16::from_bits(bits - 1);
+            assert!(f16_double_rounded(&n, &d, low), "{n} / {d}");
+        }
+        // One ulp off far from a midpoint is not double rounding
+        assert!(!f16_double_rounded(
+            &BigInt::from(1),
+            &BigInt::from(1),
+            f16::from_bits(0x3C01)
+        ));
     }
 }

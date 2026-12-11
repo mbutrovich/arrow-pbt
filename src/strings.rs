@@ -5,13 +5,16 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, BooleanArray, Datum, Scalar};
 use arrow_schema::{ArrowError, DataType};
+use half::f16;
 use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
 use proptest::test_runner::TestCaseError;
 
 use crate::props::R;
 use crate::props::big;
-use crate::props::{as_val, decimal_scale, fail, fits, pow10};
+use crate::props::{
+    as_val, decimal_scale, f16_double_rounded, f16_nearest, f16_of_f64, fail, fits, pow10,
+};
 use crate::val::check_rows;
 use crate::val::{Val, same_float, vals};
 use arrow_array::LargeStringArray;
@@ -326,6 +329,28 @@ pub fn string_ops((x, y, scalar, start, len): (ArrayRef, ArrayRef, bool, i64, Op
     Ok(())
 }
 
+/// `m * 10^e` as `num / den`
+fn exact(m: BigInt, e: i64) -> (BigInt, BigInt) {
+    let p = BigInt::from(10).pow(e.unsigned_abs() as u32);
+    if e >= 0 {
+        (m * p, BigInt::from(1))
+    } else {
+        (m, p)
+    }
+}
+
+/// Whether a cast of `text` to Float16 gave the neighbor that rounding twice
+/// gives
+fn double_rounded(text: &Val, got: &Val, to: &DataType) -> bool {
+    let (Val::Str(s), Val::Raw(b), DataType::Float16) = (text, got, to) else {
+        return false;
+    };
+    decimal_text(s).is_some_and(|(m, e)| {
+        let (n, d) = exact(m, e);
+        f16_double_rounded(&n, &d, f16::from_le_bytes(b[..].try_into().unwrap()))
+    })
+}
+
 /// Text accepted by `parse_decimal`'s documented grammar, as a mantissa
 /// (all digits, sign applied) and the power of ten it is multiplied by
 fn decimal_text(s: &str) -> Option<(BigInt, i64)> {
@@ -445,9 +470,7 @@ pub fn cast_text((x, to, safe): (ArrayRef, DataType, bool)) -> R {
         }
         for i in 0..v.len() {
             let same = match (&v[i], &got[i]) {
-                (a @ Val::Raw(_), b @ Val::Raw(_))
-                    if matches!(from, DataType::Float32 | DataType::Float64) =>
-                {
+                (a @ Val::Raw(_), b @ Val::Raw(_)) if from.is_floating() => {
                     same_float(a.as_f64(), b.as_f64())
                 }
                 (a, b) => a == b,
@@ -526,6 +549,19 @@ pub fn cast_text((x, to, safe): (ArrayRef, DataType, bool)) -> R {
                     .parse::<f32>()
                     .ok()
                     .map(|f| Some(Val::Raw(f.to_le_bytes().to_vec()))),
+                // The decimal's exact value, rounded once. NaN, the
+                // infinities, zero, and values past `f64`'s range round the
+                // same from `f64`
+                DataType::Float16 => t.parse::<f64>().ok().map(|f| {
+                    let h = match decimal_text(t) {
+                        Some((m, e)) if f.is_finite() && f != 0.0 => {
+                            let (n, d) = exact(m, e);
+                            f16_nearest(&n, &d)
+                        }
+                        _ => f16_of_f64(f),
+                    };
+                    Some(Val::Raw(h.to_le_bytes().to_vec()))
+                }),
                 _ => None,
             }
         };
@@ -549,6 +585,7 @@ pub fn cast_text((x, to, safe): (ArrayRef, DataType, bool)) -> R {
         )),
         Ok(out) => {
             let got = vals(out.as_ref());
+            let mut known_rows = false;
             for i in 0..v.len() {
                 if open[i] {
                     continue;
@@ -557,19 +594,35 @@ pub fn cast_text((x, to, safe): (ArrayRef, DataType, bool)) -> R {
                     (g @ Val::Raw(a), e @ Val::Raw(_))
                         if matches!(
                             (a.len(), &to),
-                            (8, DataType::Float64) | (4, DataType::Float32)
+                            (8, DataType::Float64)
+                                | (4, DataType::Float32)
+                                | (2, DataType::Float16)
                         ) =>
                     {
                         same_float(g.as_f64(), e.as_f64())
                     }
                     (g, e) => g == e,
                 };
-                if !same {
-                    return Err(ctx(format!(
-                        "row {i}: {:?} gave {:?}, expected {:?}",
-                        v[i], got[i], expected[i]
-                    )));
+                if same {
+                    continue;
                 }
+                if double_rounded(&v[i], &got[i], &to) {
+                    known_rows = true;
+                    continue;
+                }
+                return Err(ctx(format!(
+                    "row {i}: {:?} gave {:?}, expected {:?}",
+                    v[i], got[i], expected[i]
+                )));
+            }
+            // Known: text to Float16 parses to `f32` and then rounds to
+            // `f16`, so text just past an `f16` midpoint can round the wrong
+            // way (apache/arrow-rs#12625). Found by reading the code, and
+            // checked by this property on main at 957bfbb2be
+            if known_rows {
+                return Err(crate::known::known(
+                    "known: text to Float16 rounds twice (apache/arrow-rs#12625)",
+                ));
             }
             Ok(())
         }

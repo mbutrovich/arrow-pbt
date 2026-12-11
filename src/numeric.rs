@@ -617,8 +617,13 @@ fn as_oracle<T: ArrowPrimitiveType>(dt: &DataType, x: T::Native) -> Val {
 /// bits. The order is taken at the input's own width, because widening an
 /// f32 to f64 can quiet a signaling NaN
 fn float_min_max(name: &str, got: Option<Val>, xs: &[&Val], want_max: bool) -> R {
-    // The key `f32::total_cmp` and `f64::total_cmp` compare
+    // The key `f16::total_cmp`, `f32::total_cmp` and `f64::total_cmp`
+    // compare
     let key = |v: &&&Val| match v {
+        Val::Raw(b) if b.len() == 2 => {
+            let x = i16::from_le_bytes(b[..].try_into().unwrap());
+            i64::from(x ^ (((x >> 15) as u16) >> 1) as i16)
+        }
         Val::Raw(b) if b.len() == 4 => {
             let x = i32::from_le_bytes(b[..].try_into().unwrap());
             i64::from(x ^ (((x >> 31) as u32) >> 1) as i32)
@@ -802,6 +807,7 @@ pub fn agg_prop(a: ArrayRef) -> R {
         UInt16 => primitive::<UInt16Type>(a.as_ref(), &v),
         UInt32 => primitive::<UInt32Type>(a.as_ref(), &v),
         UInt64 => primitive::<UInt64Type>(a.as_ref(), &v),
+        Float16 => primitive::<Float16Type>(a.as_ref(), &v),
         Float32 => primitive::<Float32Type>(a.as_ref(), &v),
         Float64 => primitive::<Float64Type>(a.as_ref(), &v),
         Decimal32(..) => primitive::<Decimal32Type>(a.as_ref(), &v),

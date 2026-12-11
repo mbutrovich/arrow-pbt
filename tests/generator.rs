@@ -291,8 +291,11 @@ fn unsupported_types_are_errors() {
         Field::new("value", DataType::Int32, true),
     ]);
     for dt in [
-        DataType::Float16,
-        DataType::Struct(Fields::from(vec![Field::new("h", DataType::Float16, true)])),
+        DataType::Struct(Fields::from(vec![Field::new(
+            "t",
+            DataType::Time32(TimeUnit::Microsecond),
+            true,
+        )])),
         DataType::Time32(TimeUnit::Microsecond),
         DataType::Time64(TimeUnit::Second),
         DataType::Decimal128(0, 0),
@@ -664,12 +667,12 @@ fn batches_of_a_schema() {
 #[test]
 fn batches_of_an_unsupported_schema() {
     let s: SchemaRef = Arc::new(Schema::new(vec![Field::new(
-        "half",
-        DataType::Float16,
+        "d",
+        DataType::Decimal128(0, 0),
         true,
     )]));
     let e = batch(&s, 1, ValueDomain::Arrow).err().unwrap();
-    assert!(e.contains("field half"), "{e}");
+    assert!(e.contains("field d"), "{e}");
     assert!(batches(&s, ValueDomain::Arrow).is_err());
 }
 

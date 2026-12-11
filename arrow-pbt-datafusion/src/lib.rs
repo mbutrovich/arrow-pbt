@@ -66,7 +66,7 @@ pub struct Call {
 /// let strategy = calls(&[vec![DataType::Utf8, DataType::Int64]]).unwrap();
 /// let call = strategy.new_tree(&mut runner).unwrap().current();
 /// assert_eq!(call.args.len(), 2);
-/// assert!(calls(&[vec![DataType::Float16]]).is_err());
+/// assert!(calls(&[vec![DataType::Decimal128(0, 0)]]).is_err());
 /// ```
 pub fn calls(signatures: &[Vec<DataType>]) -> Result<BoxedStrategy<Call>, String> {
     if signatures.is_empty() {

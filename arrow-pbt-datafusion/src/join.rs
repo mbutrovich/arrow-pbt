@@ -89,7 +89,7 @@ pub struct JoinCase {
 /// let case = joins(&[DataType::Int32]).unwrap().new_tree(&mut runner).unwrap().current();
 /// assert!((1..=2).contains(&case.keys));
 /// assert_eq!(case.left_schema.field(0), case.right_schema.field(0));
-/// assert!(joins(&[DataType::Float16]).is_err());
+/// assert!(joins(&[DataType::Decimal128(0, 0)]).is_err());
 /// ```
 pub fn joins(key_types: &[DataType]) -> Result<BoxedStrategy<JoinCase>, String> {
     if key_types.is_empty() {
@@ -194,7 +194,7 @@ pub fn joins(key_types: &[DataType]) -> Result<BoxedStrategy<JoinCase>, String> 
 /// let mut runner = TestRunner::deterministic();
 /// let case = sort_merge_joins(&[DataType::Int32]).unwrap().new_tree(&mut runner).unwrap().current();
 /// assert_eq!(case.sort_options.unwrap().len(), case.keys);
-/// assert!(sort_merge_joins(&[DataType::Float16]).is_err());
+/// assert!(sort_merge_joins(&[DataType::Decimal128(0, 0)]).is_err());
 /// ```
 pub fn sort_merge_joins(key_types: &[DataType]) -> Result<BoxedStrategy<JoinCase>, String> {
     let options = (any::<bool>(), any::<bool>())
