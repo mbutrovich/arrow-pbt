@@ -90,7 +90,9 @@ fn row(a: &Arg, i: usize) -> &Val {
 // `repeat` returns an error for a row over `i32::MAX` bytes on `Utf8` and
 // `Utf8View`, and for a row or a result over `u32::MAX` bytes on
 // `LargeUtf8`, before it allocates. Up to that cap it allocates the whole
-// result, so `repeat_before` discards a result over the budget before the call
+// result, so `repeat_before` discards a result over the budget before the call.
+// `Utf8View` caps only rows, because a view array's data can span buffers, so
+// it allocates any total of rows within the cap
 fn repeat_before(call: &Call) -> Result<(), TestCaseError> {
     let all_scalar = call.args.iter().all(|a| matches!(a, Arg::Scalar(_)));
     let bytes: Vec<u128> = (0..rows(call))
@@ -125,8 +127,11 @@ fn repeat_before(call: &Call) -> Result<(), TestCaseError> {
         ));
     }
     let costly = |b: u128| b > BUDGET && b <= cap;
-    let broadcast = all_scalar && total > BUDGET && bytes.iter().all(|&b| b <= cap);
-    if costly(total) || broadcast || bytes.into_iter().any(costly) {
+    let rows_fit = bytes.iter().all(|&b| b <= cap);
+    let broadcast = all_scalar && total > BUDGET && rows_fit;
+    let view_total =
+        call.fields[0].data_type() == &DataType::Utf8View && total > BUDGET && rows_fit;
+    if costly(total) || broadcast || view_total || bytes.into_iter().any(costly) {
         return Err(TestCaseError::reject(
             "outside the budget: a result over 64 MiB",
         ));
