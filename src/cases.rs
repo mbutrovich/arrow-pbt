@@ -1271,6 +1271,37 @@ pub fn divisor() -> BoxedStrategy<DivisorCase> {
         .boxed()
 }
 
+/// One `i256` value: a limit of a primitive integer type or one past it, a
+/// value at or within one of a rounding tie of `f32` or `f64`, or any value
+/// that `integer` draws for `i256`
+pub fn i256_value() -> BoxedStrategy<BigInt> {
+    let dom = DivisorType::I256.domain();
+    let one = BigInt::from(1);
+    let mut limits = vec![dom.lo.clone(), dom.hi.clone()];
+    for b in [8, 16, 32, 64, 128] {
+        let half = &one << (b - 1);
+        for x in [BigInt::zero(), -&half, &half - 1, (&one << b) - 1] {
+            limits.extend([&x - 1, x.clone(), &x + 1]);
+        }
+    }
+    limits.retain(|x| dom.lo <= *x && *x <= dom.hi);
+    limits.sort();
+    limits.dedup();
+    // An odd significand one bit wider than the float's, shifted left, is
+    // halfway between two floats. One more or less moves it off the tie. The
+    // largest is below 2^255, so every value fits `i256`
+    let tie = (prop_oneof![Just(24u32), Just(53u32)], any::<u64>())
+        .prop_flat_map(|(bits, r)| {
+            let q = (1u64 << bits) | (r & ((1u64 << bits) - 1)) | 1;
+            (Just(q), 0..=255 - (bits + 1), -1..=1i32, any::<bool>())
+        })
+        .prop_map(move |(q, shift, e, negative)| {
+            let t = (BigInt::from(q) << shift) + e;
+            if negative { -t } else { t }
+        });
+    prop_oneof![1 => select(limits), 1 => tie, 2 => integer(&dom)].boxed()
+}
+
 /// An integer of `dom`: an edge, within one of a power of two or ten, a
 /// value that fits a narrower width, or any bit length
 fn integer(dom: &Domain) -> BoxedStrategy<BigInt> {

@@ -1,6 +1,6 @@
 //! Properties for `neg`, the arity helpers, the bitwise kernels, the
 //! aggregate kernels, fixed-point decimal multiplication, decimal
-//! formatting, and the precomputed divisors
+//! formatting, the precomputed divisors, and `i256` conversions
 
 use arrow_arith::aggregate as agg;
 use arrow_array::cast::AsArray;
@@ -9,11 +9,12 @@ use arrow_array::{
     Array, ArrayAccessor, ArrayRef, ArrowNativeTypeOp, ArrowNumericType, ArrowPrimitiveType,
     PrimitiveArray,
 };
+use arrow_buffer::i256;
 use arrow_buffer::{ArrowNativeType, NullBuffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
-use num_traits::{Signed, ToPrimitive, WrappingShl, WrappingShr};
+use num_traits::{AsPrimitive, Signed, ToPrimitive, WrappingShl, WrappingShr};
 use proptest::test_runner::TestCaseError;
 use std::cell::Cell;
 use std::ops::{BitAnd, BitOr, BitXor, Not};
@@ -1340,4 +1341,174 @@ pub fn divisor_prop(c: DivisorCase) -> R {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- i256 conversions
+
+/// `v` rounded to nearest, ties to even, at a significand of `bits` bits,
+/// as an `f64`. Every `i256` is below `f64::MAX`, so the result is finite
+fn round_to_float(v: &BigInt, bits: u64) -> f64 {
+    let m = v.magnitude();
+    let shift = m.bits().saturating_sub(bits);
+    let mut q = m >> shift;
+    if shift > 0 {
+        let rem = m - (&q << shift);
+        let half = BigUint::from(1u8) << (shift - 1);
+        if rem > half || (rem == half && q.is_odd()) {
+            q += 1u8;
+        }
+    }
+    // `q` has at most `bits + 1` bits and the scale is a power of two, so
+    // both conversions and the product are exact
+    let x = q.to_f64().unwrap() * f64::from_bits((1023 + shift) << 52);
+    if v.is_negative() { -x } else { x }
+}
+
+/// The `i256` conversion API against `BigInt`, for one value:
+/// - `from_parts`, `from_le_bytes` and `from_be_bytes` build the same value,
+///   and `to_parts`, `to_le_bytes` and `to_be_bytes` return those parts and
+///   bytes.
+/// - `from_i128`, `From` and `AsPrimitive<i256>` from each primitive integer
+///   type the value fits give the value.
+/// - The inherent `to_i128` returns the value when it fits `i128` and none
+///   otherwise, and `as_i128` returns its low 128 bits.
+/// - Each integer method of `ToPrimitive` returns the value when it fits the
+///   target type and none otherwise, as the trait's rustdoc says.
+/// - `ToPrimitive::to_f64` and `to_f32` round to nearest, ties to even. The
+///   trait's rustdoc doesn't name a rounding, but num-traits implements both
+///   for every primitive integer with `as`, which the Rust Reference defines
+///   to round that way, and
+///   apache/arrow-rs#12355 fixed `to_f32` to round once. The rustdoc allows
+///   none for a value past the target type's range, which only `f32` has.
+pub fn i256_conversions(v: BigInt) -> R {
+    let err = |m: String| Err(fail(format!("i256 {v}: {m}")));
+    // The case strategy draws values that fit 256 bits, so the conversions
+    // succeed
+    let (high, low) = v.div_mod_floor(&(BigInt::from(1) << 128));
+    let parts = (
+        u128::try_from(&low).unwrap(),
+        i128::try_from(&high).unwrap(),
+    );
+    let x = i256::from_parts(parts.0, parts.1);
+    let mut le = v.to_signed_bytes_le();
+    le.resize(32, if v.is_negative() { 0xFF } else { 0 });
+    let le: [u8; 32] = le.try_into().unwrap();
+    let mut be = le;
+    be.reverse();
+    if i256::from_le_bytes(le) != x || i256::from_be_bytes(be) != x {
+        return err("from_le_bytes, from_be_bytes and from_parts disagree".into());
+    }
+    if x.to_parts() != parts {
+        return err(format!(
+            "to_parts returned {:?}, expected {parts:?}",
+            x.to_parts()
+        ));
+    }
+    if x.to_le_bytes() != le || x.to_be_bytes() != be {
+        return err("to_le_bytes or to_be_bytes returned other bytes".into());
+    }
+
+    macro_rules! from_ints {
+        ($($t:ty),*) => {$(
+            if let Ok(n) = <$t>::try_from(&v)
+                && AsPrimitive::<i256>::as_(n) != x
+            {
+                let t = stringify!($t);
+                return err(format!("AsPrimitive::<i256>::as_ from {t} returned another value"));
+            }
+        )*};
+    }
+    from_ints!(i8, i16, i32, i64, u8, u16, u32, u64);
+    macro_rules! from_signed {
+        ($($t:ty),*) => {$(
+            if let Ok(n) = <$t>::try_from(&v)
+                && i256::from(n) != x
+            {
+                return err(format!("From<{}> returned another value", stringify!($t)));
+            }
+        )*};
+    }
+    from_signed!(i8, i16, i32, i64, i128);
+    if let Ok(n) = i128::try_from(&v)
+        && i256::from_i128(n) != x
+    {
+        return err("from_i128 returned another value".into());
+    }
+
+    let fits_i128 = i128::try_from(&v).ok();
+    if i256::to_i128(x) != fits_i128 {
+        return err(format!(
+            "to_i128 returned {:?}, expected {fits_i128:?}",
+            i256::to_i128(x)
+        ));
+    }
+    // `as` reinterprets the low bits, which is the wrapping `as_i128` names
+    if x.as_i128() != parts.0 as i128 {
+        return err(format!(
+            "as_i128 returned {}, expected the low 128 bits",
+            x.as_i128()
+        ));
+    }
+
+    // (method, returned, expected)
+    macro_rules! to_ints {
+        ($($m:ident: $t:ty),*) => {
+            [$((
+                stringify!($m),
+                ToPrimitive::$m(&x).map(BigInt::from),
+                <$t>::try_from(&v).ok().map(BigInt::from),
+            )),*]
+        };
+    }
+    let ints = to_ints!(
+        to_i8: i8, to_i16: i16, to_i32: i32, to_i64: i64, to_i128: i128, to_isize: isize,
+        to_u8: u8, to_u16: u16, to_u32: u32, to_u64: u64, to_u128: u128, to_usize: usize
+    );
+    let mut known_bug = None;
+    for (method, got, want) in ints {
+        // Known: arrow-buffer doesn't override `to_i128` and `to_u128`, so
+        // num-traits' defaults go through `to_i64` and `to_u64` and return
+        // none past the 64-bit type. Found by reading the code, and checked
+        // by this property on main at 957bfbb2be (apache/arrow-rs#12646).
+        // The other checks still run on the value
+        let past_64 = match method {
+            "to_i128" => i64::try_from(&v).is_err(),
+            "to_u128" => u64::try_from(&v).is_err(),
+            _ => false,
+        };
+        if got.is_none() && want.is_some() && past_64 {
+            known_bug = Some(method);
+        } else if got != want {
+            return err(format!(
+                "ToPrimitive::{method} returned {got:?}, expected {want:?}"
+            ));
+        }
+    }
+
+    let f64_want = round_to_float(&v, 53);
+    match ToPrimitive::to_f64(&x) {
+        Some(f) if f.to_bits() == f64_want.to_bits() => {}
+        got => {
+            return err(format!(
+                "ToPrimitive::to_f64 returned {got:?}, expected {f64_want:?}"
+            ));
+        }
+    }
+    // Exact in `f64`, and `as` rounds it to infinity only past `f32::MAX`
+    let f32_want = round_to_float(&v, 24) as f32;
+    match ToPrimitive::to_f32(&x) {
+        Some(f) if f.to_bits() == f32_want.to_bits() => {}
+        None if f32_want.is_infinite() => {}
+        got => {
+            return err(format!(
+                "ToPrimitive::to_f32 returned {got:?}, expected {f32_want:?}"
+            ));
+        }
+    }
+    match known_bug {
+        Some(method) => Err(crate::known::known(format!(
+            "known: ToPrimitive::{method} for i256 returns none past 64 bits (apache/arrow-rs#12646)"
+        ))),
+        None => Ok(()),
+    }
 }

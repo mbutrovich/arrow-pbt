@@ -14,6 +14,7 @@ use crate::temporal::TemporalCase;
 use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
 use arrow_schema::{DataType, UnionMode};
 use arrow_select::coalesce::BatchCoalescer;
+use num_bigint::BigInt;
 use proptest::strategy::{BoxedStrategy, Strategy, ValueTree};
 use proptest::test_runner::Config;
 use std::fmt::Debug;
@@ -150,6 +151,12 @@ impl Inputs for (ArrayRef, ArrayRef, bool, i64, Option<u64>) {
 }
 
 impl Inputs for DivisorCase {
+    fn arrays(&self) -> Vec<ArrayRef> {
+        vec![]
+    }
+}
+
+impl Inputs for BigInt {
     fn arrays(&self) -> Vec<ArrayRef> {
         vec![]
     }

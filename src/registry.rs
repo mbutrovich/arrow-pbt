@@ -160,6 +160,12 @@ pub fn all_properties() -> Vec<Entry> {
         entry("bitwise", "arity", cases::arity, numeric::bitwise_prop),
         entry("divisor", "divisor", cases::divisor, numeric::divisor_prop),
         entry(
+            "i256_conversions",
+            "i256_value",
+            cases::i256_value,
+            numeric::i256_conversions,
+        ),
+        entry(
             "aggregate",
             "aggregate",
             cases::aggregate,

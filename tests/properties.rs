@@ -187,6 +187,11 @@ mod arrow_arith {
     }
 
     #[test]
+    fn i256_conversions() {
+        check("i256_conversions");
+    }
+
+    #[test]
     fn aggregate() {
         check("aggregate");
     }
