@@ -9,8 +9,8 @@ use arrow_array::types::{Decimal32Type, Decimal64Type, Decimal128Type, Decimal25
 use arrow_array::{Array, make_array};
 use arrow_data::{ArrayData, BufferSpec, layout};
 use arrow_pbt::generator::{
-    GeneratedArray, GeneratorType, ValueDomain, all_types, array, batch, batches, build, len,
-    pooled_batch, rows, schemas, seed, value_pool,
+    BATCH_CELLS, GeneratedArray, GeneratorType, ValueDomain, all_types, array, batch, batches,
+    build, len, pooled_batch, rows, schemas, seed, value_pool,
 };
 use arrow_pbt::run::check;
 use arrow_pbt::types::is_empty_union;
@@ -718,6 +718,22 @@ fn streams_vary_in_shape() {
         none && empty && uneven,
         "none {none}, empty {empty}, uneven {uneven}"
     );
+}
+
+/// A batch of a wide schema holds at most `BATCH_CELLS` cells, and reaches that
+#[test]
+fn wide_batches_are_shorter() {
+    let fields: Vec<_> = (0..66)
+        .map(|i| Field::new(format!("c{i}"), DataType::Int32, true))
+        .collect();
+    let s: SchemaRef = Arc::new(Schema::new(fields));
+    let strategy = batches(&s, ValueDomain::Arrow).unwrap();
+    let mut runner = TestRunner::deterministic();
+    let most = (0..64)
+        .flat_map(|_| strategy.new_tree(&mut runner).unwrap().current())
+        .map(|g| g.num_rows)
+        .max();
+    assert_eq!(most, Some(BATCH_CELLS / 66));
 }
 
 /// Pools hold one to eight rows of their type, and none is null when the

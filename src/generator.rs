@@ -1275,6 +1275,11 @@ pub fn len() -> BoxedStrategy<usize> {
     .boxed()
 }
 
+/// The most cells, rows times columns, in a batch [`batches`] draws. Two
+/// columns still reach the longest length [`len`] draws, and eight reach
+/// 8192, DataFusion's default batch size
+pub const BATCH_CELLS: usize = 65536;
+
 /// The most rows an array with `Int16` run ends can hold
 const INT16_RUN_ENDS: usize = i16::MAX as usize;
 
@@ -2230,7 +2235,8 @@ pub fn batch(
 
 /// Zero to four batches of `schema`, none one time in ten, each with its own
 /// length as [`len`] draws it, which includes no rows, and at most
-/// [`max_len`] of every field's type
+/// [`max_len`] of every field's type and [`BATCH_CELLS`] divided by the
+/// number of fields
 ///
 /// # Errors
 ///
@@ -2257,7 +2263,9 @@ pub fn batches(
 ) -> Result<BoxedStrategy<Vec<GeneratedBatch>>, String> {
     let types = column_types(schema)?;
     let schema = schema.clone();
-    let most = types.iter().map(max_len).min().unwrap_or(usize::MAX);
+    // Each row keeps its value tree, of up to a few KB, for the whole case
+    let cells = BATCH_CELLS.checked_div(types.len()).unwrap_or(usize::MAX);
+    let most = types.iter().map(max_len).fold(cells, usize::min);
     let one = len()
         .prop_flat_map(move |n| batch_of(&schema, &types, n.min(most), domain))
         .boxed();
