@@ -14,7 +14,7 @@ use arrow_buffer::{ArrowNativeType, NullBuffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType};
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
-use num_traits::{AsPrimitive, Signed, ToPrimitive, WrappingShl, WrappingShr};
+use num_traits::{AsPrimitive, FromBytes, Signed, ToBytes, ToPrimitive, WrappingShl, WrappingShr};
 use proptest::test_runner::TestCaseError;
 use std::cell::Cell;
 use std::ops::{BitAnd, BitOr, BitXor, Not};
@@ -1373,7 +1373,7 @@ fn round_to_float(v: &BigInt, bits: u64) -> f64 {
 /// The `i256` conversion API against `BigInt`, for one value:
 /// - `from_parts`, `from_le_bytes` and `from_be_bytes` build the same value,
 ///   and `to_parts`, `to_le_bytes` and `to_be_bytes` return those parts and
-///   bytes.
+///   bytes. The byte methods of `FromBytes` and `ToBytes` do the same.
 /// - `from_i128`, `From` and `AsPrimitive<i256>` from each primitive integer
 ///   type the value fits give the value.
 /// - The inherent `to_i128` returns the value when it fits `i128` and none
@@ -1401,7 +1401,11 @@ pub fn i256_conversions(v: BigInt) -> R {
     let le: [u8; 32] = le.try_into().unwrap();
     let mut be = le;
     be.reverse();
-    if i256::from_le_bytes(le) != x || i256::from_be_bytes(be) != x {
+    if i256::from_le_bytes(le) != x
+        || i256::from_be_bytes(be) != x
+        || <i256 as FromBytes>::from_le_bytes(&le) != x
+        || <i256 as FromBytes>::from_be_bytes(&be) != x
+    {
         return err("from_le_bytes, from_be_bytes and from_parts disagree".into());
     }
     if x.to_parts() != parts {
@@ -1410,7 +1414,11 @@ pub fn i256_conversions(v: BigInt) -> R {
             x.to_parts()
         ));
     }
-    if x.to_le_bytes() != le || x.to_be_bytes() != be {
+    if x.to_le_bytes() != le
+        || x.to_be_bytes() != be
+        || ToBytes::to_le_bytes(&x) != le
+        || ToBytes::to_be_bytes(&x) != be
+    {
         return err("to_le_bytes or to_be_bytes returned other bytes".into());
     }
 

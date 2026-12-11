@@ -2136,37 +2136,29 @@ pub fn cast_prop((x, to, safe): (ArrayRef, DataType, bool)) -> R {
             let wrong: Vec<usize> = (0..got.len())
                 .filter(|&i| !open[i] && !same(&got[i], &expected[i]))
                 .collect();
-            // Known: casts to Float16 that round twice, from decimals through
-            // `f64` and `half`'s `from_f64` (apache/arrow-rs#12626), and from
-            // Float64 through `f32` (apache/arrow-rs#12475, fixed by
-            // apache/arrow-rs#12476 after this crate's arrow-rs commit). Found
-            // by reading the code, and checked by this property on main at
+            // Known: casts from decimals to Float16 round twice, through `f64`
+            // and `half`'s `from_f64` (apache/arrow-rs#12626). Found by
+            // reading the code, and checked by this property on main at
             // 957bfbb2be
             let double_rounded = |i: usize| {
-                let Val::Raw(b) = &got[i] else {
+                let (Val::Raw(b), Num::Exact(n, s)) = (&got[i], num(&from, &v[i])) else {
                     return false;
                 };
                 let got = f16::from_le_bytes(b[..].try_into().unwrap());
-                let (n, d) = match num(&from, &v[i]) {
-                    Num::Exact(n, s) if s >= 0 => (n, pow10(s)),
-                    Num::Exact(n, s) => (n * pow10(-s), BigInt::from(1)),
-                    Num::Float(f) if f.is_finite() => f64_ratio(f),
-                    Num::Float(_) => return false,
+                let (n, d) = if s >= 0 {
+                    (n, pow10(s))
+                } else {
+                    (n * pow10(-s), BigInt::from(1))
                 };
                 f16_double_rounded(&n, &d, got)
             };
-            let issue = match from {
-                DataType::Float64 => Some("apache/arrow-rs#12475"),
-                ref f if is_dec(f) => Some("apache/arrow-rs#12626"),
-                _ => None,
-            };
-            if let Some(issue) = issue
+            if is_dec(&from)
                 && to == DataType::Float16
                 && !wrong.is_empty()
                 && wrong.iter().all(|&i| double_rounded(i))
             {
                 return Err(known(format!(
-                    "known: {from} to Float16 rounds twice ({issue})"
+                    "known: {from} to Float16 rounds twice (apache/arrow-rs#12626)"
                 )));
             }
             if let Some(&i) = wrong.first() {
