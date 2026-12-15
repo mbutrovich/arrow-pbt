@@ -1077,12 +1077,16 @@ pub fn temporal_arith() -> BoxedStrategy<TemporalCase> {
             U::Nanosecond,
         ])
     };
+    // A quarter-hour offset, as in Asia/Kathmandu, and a half-hour offset
+    // west of UTC, as in Pacific/Marquesas
     let tz = || {
         select(vec![
             None,
             Some(Arc::<str>::from("+05:30")),
+            Some(Arc::<str>::from("+05:45")),
             Some(Arc::<str>::from("UTC")),
             Some(Arc::<str>::from("-03:00")),
+            Some(Arc::<str>::from("-09:30")),
         ])
     };
     let interval = || {
@@ -1154,11 +1158,15 @@ pub fn temporal_arith() -> BoxedStrategy<TemporalCase> {
 pub fn temporal_cast() -> BoxedStrategy<TemporalCastCase> {
     use arrow_schema::{DataType as D, TimeUnit as U};
     let units = vec![U::Second, U::Millisecond, U::Microsecond, U::Nanosecond];
+    // A quarter-hour offset, as in Asia/Kathmandu, and a half-hour offset
+    // west of UTC, as in Pacific/Marquesas
     let tzs = vec![
         None,
         Some(Arc::<str>::from("+05:30")),
+        Some(Arc::<str>::from("+05:45")),
         Some(Arc::<str>::from("UTC")),
         Some(Arc::<str>::from("-03:00")),
+        Some(Arc::<str>::from("-09:30")),
     ];
     let ts = {
         let (units, tzs) = (units.clone(), tzs.clone());
