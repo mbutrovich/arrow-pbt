@@ -56,10 +56,18 @@ fn add_months(day: i128, months: i128) -> i128 {
     days_from_civil(ny, nm, d.min(days_in_month(ny, nm)))
 }
 
-/// Dates this far from 1970 are past what chrono represents, so the result
-/// there is left open: an error or the right value both pass
+/// Dates within this range of 1970 are within what chrono represents. The
+/// model does not encode chrono's exact limit, so between this range and
+/// `past_calendar_range` the result is left open: an error or the right
+/// value both pass
 fn in_calendar_range(day: i128) -> bool {
     civil_from_days(day).0.abs() < 262_000
+}
+
+/// Dates this far from 1970 are past every date chrono represents, so a
+/// cast through chrono gives null when safe and an error otherwise
+fn past_calendar_range(day: i128) -> bool {
+    civil_from_days(day).0.abs() > 262_200
 }
 
 fn unit_ns(u: &TimeUnit) -> i128 {
@@ -546,9 +554,11 @@ fn cast_row(from: &DataType, to: &DataType, v: &Val) -> Row {
                 // A time without a zone is read as local time in the new zone
                 (None, Some(_)) => {
                     let utc = scaled * unit_ns(tu) - offset_ns(ttz.as_deref());
-                    if !in_calendar_range(utc.div_euclid(DAY_NS))
-                        || !in_calendar_range(scaled * unit_ns(tu) / DAY_NS)
-                    {
+                    let local_day = scaled * unit_ns(tu) / DAY_NS;
+                    if past_calendar_range(local_day) {
+                        return Row::Overflow;
+                    }
+                    if !in_calendar_range(utc.div_euclid(DAY_NS)) || !in_calendar_range(local_day) {
                         return Row::Open;
                     }
                     fit(utc.div_euclid(unit_ns(tu)), 64, true)
@@ -560,7 +570,7 @@ fn cast_row(from: &DataType, to: &DataType, v: &Val) -> Row {
             let local = x * unit_ns(fu) + offset_ns(tz.as_deref());
             let day = local.div_euclid(DAY_NS);
             if tz.is_some() && !in_calendar_range(day) {
-                return if civil_from_days(day).0.abs() > 262_200 {
+                return if past_calendar_range(day) {
                     Row::Overflow
                 } else {
                     Row::Open
@@ -578,13 +588,18 @@ fn cast_row(from: &DataType, to: &DataType, v: &Val) -> Row {
         }
         (Date32, Date64) => fit(x * 86_400_000, 64, true),
         (Date64, Date32) => fit(x.div_euclid(86_400_000), 32, true),
-        (Date32 | Date64, Timestamp(tu, None)) => {
+        // To a zone, arrow-rs casts to a timestamp without one first, and
+        // then reads that as local time in the zone
+        (Date32 | Date64, Timestamp(tu, tz)) => {
             let day = if *from == Date32 {
                 x
             } else {
                 x.div_euclid(86_400_000)
             };
-            fit(day * DAY_NS / unit_ns(tu), 64, true)
+            match (fit(day * DAY_NS / unit_ns(tu), 64, true), tz) {
+                (Row::Value(local), Some(_)) => cast_row(&Timestamp(*tu, None), to, &local),
+                (r, _) => r,
+            }
         }
         (Time32(_) | Time64(_), Time32(_) | Time64(_)) => {
             let ns = x * time_ns(from);

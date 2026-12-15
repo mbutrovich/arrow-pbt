@@ -1164,10 +1164,6 @@ pub fn temporal_cast() -> BoxedStrategy<TemporalCastCase> {
         let (units, tzs) = (units.clone(), tzs.clone());
         move || (select(units.clone()), select(tzs.clone())).prop_map(|(u, z)| D::Timestamp(u, z))
     };
-    let ts_none = {
-        let units = units.clone();
-        move || select(units.clone()).prop_map(|u| D::Timestamp(u, None))
-    };
     let time = || {
         select(vec![
             D::Time32(U::Second),
@@ -1191,7 +1187,7 @@ pub fn temporal_cast() -> BoxedStrategy<TemporalCastCase> {
             Just(D::Date32),
             prop_oneof![
                 Just(D::Date64).boxed(),
-                ts_none().boxed(),
+                ts().boxed(),
                 Just(D::Int32).boxed()
             ]
         ),
@@ -1199,7 +1195,7 @@ pub fn temporal_cast() -> BoxedStrategy<TemporalCastCase> {
             Just(D::Date64),
             prop_oneof![
                 Just(D::Date32).boxed(),
-                ts_none().boxed(),
+                ts().boxed(),
                 Just(D::Int64).boxed()
             ]
         ),
