@@ -113,18 +113,7 @@ pub fn round_trip_ipc((a, offset, len): (ArrayRef, usize, usize)) -> R {
 pub fn round_trip_ffi((a, offset, len): (ArrayRef, usize, usize)) -> R {
     check_in(a.as_ref())?;
     let s = a.slice(offset, len);
-    let back = ffi_round_trip(&s).map_err(|e| {
-        // Known: the import rejects the format string of a union with no
-        // fields, which the export writes. Found by this harness on main at
-        // 957bfbb2be (apache/arrow-rs#12606)
-        if e.contains("The Union type requires an integer type id")
-            && any_type(s.data_type(), &is_empty_union)
-        {
-            known("known: FFI import rejects a union with no fields (apache/arrow-rs#12606)")
-        } else {
-            fail(e)
-        }
-    })?;
+    let back = ffi_round_trip(&s).map_err(fail)?;
     check_rows(&back, s.data_type(), &vals(s.as_ref()))
 }
 
@@ -336,33 +325,12 @@ pub(crate) fn run_end_overflow(e: &ArrowError, bound: usize) -> bool {
 /// for measuring how many cases end there
 pub static RUN_END_OVERFLOWS: AtomicUsize = AtomicUsize::new(0);
 
-/// The discard for the panic of `take` on an output that holds more rows
-/// than its `Int16` run ends allow. `take_run` converts each new run end with
-/// `from_usize(..).unwrap()`. Found by review of apache/arrow-rs#12477, and
-/// reached by this harness once lengths went past `i16::MAX`
-/// (apache/arrow-rs#12601)
-pub(crate) fn known_take_overflow(msg: &str, bound: usize) -> Option<TestCaseError> {
-    (msg.contains("called `Option::unwrap()` on a `None` value") && bound > INT16_RUN_ENDS).then(
-        || known("known: take panics when its output overflows Int16 run ends (apache/arrow-rs#12601)"),
-    )
-}
-
 /// The bound of `int16_run_end_rows` for `take(values, indices)`
 pub(crate) fn int16_take_bound(values: &dyn Array, indices: &Int32Array) -> usize {
     let valid = (0..indices.len())
         .filter(|&i| indices.is_valid(i))
         .map(|i| (0, indices.value(i) as usize));
     int16_run_end_rows(values.data_type(), &[values], valid, indices.null_count())
-}
-
-/// Runs a `take` whose output `bound` bounds, turning its panic on an output
-/// past what `Int16` run ends allow into the known-bug discard, and any
-/// other panic into a failure
-pub(crate) fn guarded_take<T>(bound: usize, f: impl FnOnce() -> T) -> Result<T, TestCaseError> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|p| {
-        let msg = panic_message(&*p);
-        known_take_overflow(&msg, bound).unwrap_or_else(|| fail(format!("panic: {msg}")))
-    })
 }
 
 /// Whether an array of `dt` can hold a null at its top level. A union holds
@@ -427,7 +395,7 @@ pub fn take((values, indices): (ArrayRef, Int32Array)) -> R {
     let dt = values.data_type();
     let bound = int16_take_bound(values.as_ref(), &indices);
     let run = |a: &ArrayRef| take(a.as_ref(), &indices, None);
-    let out = match guarded_take(bound, || run(&values))? {
+    let out = match run(&values) {
         Err(e) if run_end_overflow(&e, bound) => return Ok(()),
         r => r.map_err(|e| kernel_err(e, dt, run))?,
     };
@@ -880,32 +848,10 @@ fn known_sparse_union_placeholder(r: R, inputs: &[ArrayRef]) -> R {
     }
 }
 
-/// Known: the row format decodes a fixed-size list by first encoding one
-/// null element with `new_null_array`, which panics for a union with no
-/// fields, so `convert_rows` panics on a fixed-size list of size 0 over one.
-/// Found by this harness on main at 957bfbb2be (apache/arrow-rs#12605)
-pub fn known_row_empty_union(r: R, types: &[&DataType]) -> R {
-    let empty_fsl = |d: &DataType| matches!(d, DataType::FixedSizeList(f, 0) if any_type(f.data_type(), &is_empty_union));
-    match r {
-        Err(TestCaseError::Fail(m))
-            if m.to_string()
-                .contains("cannot construct null data from an empty union")
-                && types.iter().any(|t| any_type(t, &empty_fsl)) =>
-        {
-            Err(known(
-                "known: the row format panics decoding a fixed-size list of a union with no fields (apache/arrow-rs#12605)",
-            ))
-        }
-        r => r,
-    }
-}
-
 pub(crate) fn with_known<T: Inputs>(property: fn(T) -> R, input: T) -> R {
     let inputs = input.arrays();
     let r = known_take_null_under_parent(ree_values_nullable(caught(|| property(input))), &inputs);
-    let r = known_sparse_union_placeholder(r, &inputs);
-    let types: Vec<&DataType> = inputs.iter().map(|a| a.data_type()).collect();
-    known_row_empty_union(r, &types)
+    known_sparse_union_placeholder(r, &inputs)
 }
 
 // ---------------------------------------------------------------- laws
@@ -965,7 +911,7 @@ pub fn law_take_take((values, i, j): (ArrayRef, Int32Array, Int32Array)) -> R {
     // An output past what `Int16` run ends allow leaves nothing to compare
     let take = |a: &ArrayRef, idx: &Int32Array| -> Result<Option<ArrayRef>, TestCaseError> {
         let bound = int16_take_bound(a.as_ref(), idx);
-        match guarded_take(bound, || arrow_select::take::take(a.as_ref(), idx, None))? {
+        match arrow_select::take::take(a.as_ref(), idx, None) {
             Err(e) if run_end_overflow(&e, bound) => Ok(None),
             r => r.map(Some).map_err(|e| kernel_err(e, dt, probe)),
         }
@@ -1362,7 +1308,7 @@ pub fn sort_prop((a, descending, nulls_first, limit): (ArrayRef, bool, bool, Opt
 use crate::inventory::Inputs;
 use crate::known::{known, ree_values_nullable};
 use crate::spec::check;
-use crate::types::{any_type, has_unmerged_dict, is_empty_union};
+use crate::types::{any_type, has_unmerged_dict};
 use arrow_array::Datum;
 use arrow_array::Scalar;
 use arrow_array::ffi::from_ffi;
@@ -2136,31 +2082,6 @@ pub fn cast_prop((x, to, safe): (ArrayRef, DataType, bool)) -> R {
             let wrong: Vec<usize> = (0..got.len())
                 .filter(|&i| !open[i] && !same(&got[i], &expected[i]))
                 .collect();
-            // Known: casts from decimals to Float16 round twice, through `f64`
-            // and `half`'s `from_f64` (apache/arrow-rs#12626). Found by
-            // reading the code, and checked by this property on main at
-            // 957bfbb2be
-            let double_rounded = |i: usize| {
-                let (Val::Raw(b), Num::Exact(n, s)) = (&got[i], num(&from, &v[i])) else {
-                    return false;
-                };
-                let got = f16::from_le_bytes(b[..].try_into().unwrap());
-                let (n, d) = if s >= 0 {
-                    (n, pow10(s))
-                } else {
-                    (n * pow10(-s), BigInt::from(1))
-                };
-                f16_double_rounded(&n, &d, got)
-            };
-            if is_dec(&from)
-                && to == DataType::Float16
-                && !wrong.is_empty()
-                && wrong.iter().all(|&i| double_rounded(i))
-            {
-                return Err(known(format!(
-                    "known: {from} to Float16 rounds twice (apache/arrow-rs#12626)"
-                )));
-            }
             if let Some(&i) = wrong.first() {
                 return Err(ctx(format!(
                     "row {i}: {:?} gave {:?}, expected {:?}",

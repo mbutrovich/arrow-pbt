@@ -34,7 +34,7 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::props::{f16_of_f64, leaf_cmp};
-use crate::types::{self, any_type};
+use crate::types::any_type;
 use crate::val::Val;
 use arrow_array::Int16Array;
 use arrow_array::LargeBinaryArray;
@@ -2959,11 +2959,6 @@ pub fn build(t: &GeneratorType, rows: &[Val], seed: u64) -> ArrayRef {
 #[doc(hidden)]
 pub static MISALIGNED: AtomicUsize = AtomicUsize::new(0);
 
-/// How many arrays skipped FFI slicing because of a known FFI bug, for the
-/// coverage report
-#[doc(hidden)]
-pub static FFI_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
-
 /// `data` with its values buffer moved to an address that is 8-byte but not
 /// 16-byte aligned, built without the alignment check a foreign producer never
 /// ran
@@ -3013,15 +3008,7 @@ fn build_node(t: &GeneratorType, rows: &[Val], l: &mut Layout) -> ArrayRef {
             return build_plain(t, rows, l);
         }
         let padded = build_plain(t, &all, l);
-        let mut mode = l.pick(&[Slicing::Array, Slicing::Data, Slicing::Ffi, Slicing::Parent]);
-        // Known: arrow-rs's FFI import rejects the format string `+us:` or
-        // `+ud:` of a union with no fields, which its export writes, so such
-        // arrays are sliced without FFI and counted. Found by this harness
-        // on main at 957bfbb2be (apache/arrow-rs#12606)
-        if matches!(mode, Slicing::Ffi) && any_type(&t.data_type(), &types::is_empty_union) {
-            FFI_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            mode = Slicing::Array;
-        }
+        let mode = l.pick(&[Slicing::Array, Slicing::Data, Slicing::Ffi, Slicing::Parent]);
         let n = rows.len();
         return match mode {
             Slicing::Array => padded.slice(pre, n),

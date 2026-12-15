@@ -9,8 +9,8 @@ use proptest::test_runner::TestCaseError;
 
 use crate::props::R;
 use crate::props::can_hold_null;
+use crate::props::int16_take_bound;
 use crate::props::{check_in, fail, known_key_overflow, known_panic};
-use crate::props::{guarded_take, int16_take_bound, known_take_overflow};
 use crate::props::{int16_concat_bound, int16_run_end_rows, run_end_overflow};
 use crate::run::{caught, panic_message};
 use crate::val::check_rows;
@@ -238,7 +238,7 @@ fn take_record_batch_body((batch, indices): (RecordBatch, Int32Array)) -> R {
         .map(|c| int16_take_bound(c.as_ref(), &indices))
         .max()
         .unwrap_or(0);
-    let r = match guarded_take(bound, || take_record_batch(&batch, &indices))? {
+    let r = match take_record_batch(&batch, &indices) {
         Err(e) if run_end_overflow(&e, bound) => return Ok(()),
         r => r,
     };
@@ -419,10 +419,7 @@ fn coalesce_body((schema, batches, target, biggest): CoalesceCase) -> R {
             Push::Indices(i) => co.push_batch_with_indices(b, i),
             Push::Interleaved(pairs) => co.push_batch_interleaved(&all, pairs),
         }))
-        .map_err(|p| {
-            let msg = panic_message(&*p);
-            known_take_overflow(&msg, bound).unwrap_or_else(|| known_panic(&columns, &msg))
-        })?;
+        .map_err(|p| known_panic(&columns, &panic_message(&*p)))?;
         match r {
             Err(e) if run_end_overflow(&e, bound) => return Ok(()),
             r => r.map_err(|e| fail(format!("push {k} ({push:?}): {e}")))?,

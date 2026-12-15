@@ -15,7 +15,6 @@ use arrow_schema::{ArrowError, DataType};
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use num_traits::{AsPrimitive, FromBytes, Signed, ToBytes, ToPrimitive, WrappingShl, WrappingShr};
-use proptest::test_runner::TestCaseError;
 use std::cell::Cell;
 use std::ops::{BitAnd, BitOr, BitXor, Not};
 
@@ -25,7 +24,6 @@ use crate::props::decimal_scale;
 use crate::props::interval_fields;
 use crate::props::round_half_away;
 use crate::props::{as_val, big, check_in, fail, fits, pow10, wrap};
-use crate::run::caught;
 use crate::val::check_rows;
 use crate::val::{Val, val_at, vals};
 
@@ -910,26 +908,7 @@ pub type FixedPointCase = (ArrayRef, ArrayRef, i8);
 /// documented. A required scale above the product scale is an error, and so
 /// is an output type that is not a valid decimal. The unchecked forms wrap
 /// to i128, and the checked one fails when the rounded product does not fit
-pub fn fixed_point_prop(case: FixedPointCase) -> R {
-    let scales = match (case.0.data_type(), case.1.data_type()) {
-        (DataType::Decimal128(_, s1), DataType::Decimal128(_, s2)) => {
-            *s1 as i32 + *s2 as i32 - case.2 as i32
-        }
-        _ => 0,
-    };
-    let r = caught(|| fixed_point_body(case));
-    // Known: the divisor 10^(product scale - required scale) is computed with
-    // `pow_wrapping` in i256, which wraps past 10^76, and the exponent is
-    // computed in i8, which overflows past 127 (apache/arrow-rs#11605)
-    match r {
-        Err(TestCaseError::Fail(_)) if scales > 76 => Err(crate::known::known(
-            "known: multiply_fixed_point divisor past 10^76 (apache/arrow-rs#11605)",
-        )),
-        r => r,
-    }
-}
-
-fn fixed_point_body((l, r, req): FixedPointCase) -> R {
+pub fn fixed_point_prop((l, r, req): FixedPointCase) -> R {
     use arrow_arith::arithmetic::{
         multiply_fixed_point, multiply_fixed_point_checked, multiply_fixed_point_dyn,
     };
@@ -1478,21 +1457,8 @@ pub fn i256_conversions(v: BigInt) -> R {
         to_i8: i8, to_i16: i16, to_i32: i32, to_i64: i64, to_i128: i128, to_isize: isize,
         to_u8: u8, to_u16: u16, to_u32: u32, to_u64: u64, to_u128: u128, to_usize: usize
     );
-    let mut known_bug = None;
     for (method, got, want) in ints {
-        // Known: arrow-buffer doesn't override `to_i128` and `to_u128`, so
-        // num-traits' defaults go through `to_i64` and `to_u64` and return
-        // none past the 64-bit type. Found by reading the code, and checked
-        // by this property on main at 957bfbb2be (apache/arrow-rs#12646).
-        // The other checks still run on the value
-        let past_64 = match method {
-            "to_i128" => i64::try_from(&v).is_err(),
-            "to_u128" => u64::try_from(&v).is_err(),
-            _ => false,
-        };
-        if got.is_none() && want.is_some() && past_64 {
-            known_bug = Some(method);
-        } else if got != want {
+        if got != want {
             return err(format!(
                 "ToPrimitive::{method} returned {got:?}, expected {want:?}"
             ));
@@ -1519,10 +1485,5 @@ pub fn i256_conversions(v: BigInt) -> R {
             ));
         }
     }
-    match known_bug {
-        Some(method) => Err(crate::known::known(format!(
-            "known: ToPrimitive::{method} for i256 returns none past 64 bits (apache/arrow-rs#12646)"
-        ))),
-        None => Ok(()),
-    }
+    Ok(())
 }

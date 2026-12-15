@@ -40,26 +40,26 @@ proptest = { version = "1.0", default-features = false, features = ["std"] }
 # the arrow crates DataFusion depends on, and the DataFusion commit under test,
 # which must build on that arrow-rs. `.cargo/config.toml` can override both
 [patch.crates-io]
-arrow = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-arith = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-array = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-buffer = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-cast = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-csv = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-data = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-ipc = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-json = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-ord = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-row = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-schema = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-select = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-arrow-string = { git = "https://github.com/apache/arrow-rs", rev = "5ac4d0510bfae05e4ff9d140340c310a08da281a" }
-datafusion-common = { git = "https://github.com/apache/datafusion", rev = "2daebf9319b4813b66a6c49c3fe8b9f464a7d6b8" }
-datafusion-execution = { git = "https://github.com/apache/datafusion", rev = "2daebf9319b4813b66a6c49c3fe8b9f464a7d6b8" }
-datafusion-expr = { git = "https://github.com/apache/datafusion", rev = "2daebf9319b4813b66a6c49c3fe8b9f464a7d6b8" }
-datafusion-functions = { git = "https://github.com/apache/datafusion", rev = "2daebf9319b4813b66a6c49c3fe8b9f464a7d6b8" }
-datafusion-physical-expr = { git = "https://github.com/apache/datafusion", rev = "2daebf9319b4813b66a6c49c3fe8b9f464a7d6b8" }
-datafusion-physical-plan = { git = "https://github.com/apache/datafusion", rev = "2daebf9319b4813b66a6c49c3fe8b9f464a7d6b8" }
+arrow = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-arith = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-array = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-buffer = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-cast = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-csv = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-data = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-ipc = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-json = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-ord = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-row = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-schema = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-select = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+arrow-string = { git = "https://github.com/apache/arrow-rs", rev = "464800015ec010eae816d308d23ee7cf2aa7db38" }
+datafusion-common = { git = "https://github.com/apache/datafusion", rev = "5f85ddb6cb7e86a7e3047f0116deeff147d72741" }
+datafusion-execution = { git = "https://github.com/apache/datafusion", rev = "5f85ddb6cb7e86a7e3047f0116deeff147d72741" }
+datafusion-expr = { git = "https://github.com/apache/datafusion", rev = "5f85ddb6cb7e86a7e3047f0116deeff147d72741" }
+datafusion-functions = { git = "https://github.com/apache/datafusion", rev = "5f85ddb6cb7e86a7e3047f0116deeff147d72741" }
+datafusion-physical-expr = { git = "https://github.com/apache/datafusion", rev = "5f85ddb6cb7e86a7e3047f0116deeff147d72741" }
+datafusion-physical-plan = { git = "https://github.com/apache/datafusion", rev = "5f85ddb6cb7e86a7e3047f0116deeff147d72741" }
 
 [package]
 name = "arrow-pbt"

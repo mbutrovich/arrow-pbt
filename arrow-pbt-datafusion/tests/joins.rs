@@ -339,51 +339,6 @@ fn sort_merge_join_keeps_its_rows_when_resplit() {
     );
 }
 
-/// Known: when the hash join's build-side hash map is empty, because the
-/// build side has no rows or every build row has a null key under
-/// `NullEqualsNothing`, its stream takes a path that ignores the output
-/// coalescer's `LimitReached`. A right anti or right mark join, which
-/// returns every probe row there, then reads its whole probe side after it
-/// has a fetch's rows. Inner, left, right, and full joins take another path
-/// by default.
-/// Found by the fetch law on DataFusion `main` at dbb98dedc3, with arrow-rs
-/// `main` at 6a3f719f1d (apache/datafusion#27726)
-fn empty_build_reads_on(
-    case: &JoinCase,
-    r: Result<(), TestCaseError>,
-) -> Result<(), TestCaseError> {
-    match &r {
-        Err(TestCaseError::Fail(m))
-            if m.message().contains("the join reads on")
-                && matches!(case.join_type, JoinType::RightAnti | JoinType::RightMark)
-                && !has_matchable_build_rows(case) =>
-        {
-            Err(known(
-                "known: the hash join reads its probe side past a fetch when its build-side hash map is empty (apache/datafusion#27726)",
-            ))
-        }
-        _ => r,
-    }
-}
-
-/// Whether the hash join's build-side hash map has an entry: under
-/// `NullEqualsNothing` it leaves out a row with a null key
-fn has_matchable_build_rows(case: &JoinCase) -> bool {
-    case.left.iter().any(|batch| {
-        let keys: Vec<ArrayRef> = batch.columns[..case.keys]
-            .iter()
-            .map(|c| c.build())
-            .collect();
-        let nulls: Vec<_> = keys.iter().map(|k| k.logical_nulls()).collect();
-        (0..batch.num_rows).any(|i| {
-            case.null_equality == NullEquality::NullEqualsNull
-                || nulls
-                    .iter()
-                    .all(|n| n.as_ref().is_none_or(|n| n.is_valid(i)))
-        })
-    })
-}
-
 /// The fetch laws on the hash join
 #[test]
 fn hash_join_fetch_returns_its_rows() {
@@ -391,12 +346,9 @@ fn hash_join_fetch_returns_its_rows() {
         "hash join fetch",
         || (joins(&key_types()).unwrap(), 0.0..=1.0f64, any::<usize>()),
         |(case, fraction, probe_batches)| {
-            empty_build_reads_on(
-                &case,
-                filtered(&case, || {
-                    check_join_fetch(&case, &hash_join, fraction, probe_batches)
-                }),
-            )
+            filtered(&case, || {
+                check_join_fetch(&case, &hash_join, fraction, probe_batches)
+            })
         },
     );
 }
@@ -715,12 +667,9 @@ fn finds_a_probe_side_that_reads_ahead() {
     });
     let cases = (joins(&key_types()).unwrap(), 0.0..=1.0f64, any::<usize>());
     let message = finds(&cases, |(case, fraction, probe_batches)| {
-        empty_build_reads_on(
-            &case,
-            filtered(&case, || {
-                check_join_fetch(&case, &*plan, fraction, probe_batches)
-            }),
-        )
+        filtered(&case, || {
+            check_join_fetch(&case, &*plan, fraction, probe_batches)
+        })
     })
     .expect("not found");
     assert!(message.contains("reads on"), "{message}");
