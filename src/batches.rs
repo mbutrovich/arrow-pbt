@@ -381,6 +381,17 @@ fn coalesce_body((schema, batches, target, biggest): CoalesceCase) -> R {
     let mut expected: Vec<Vec<Val>> = vec![vec![]; schema.fields().len()];
     let mut out = vec![];
     let (mut pushed, mut emitted) = (0, 0);
+    // The coalescer concatenates the arrays it buffers. Slice, filter and
+    // take keep a list view's whole child, so each push still buffered counts
+    // its whole children, as `int16_concat_bound` does: the row it ends at,
+    // and its bound for each column
+    let mut held_pushes: Vec<(usize, Vec<usize>)> = vec![];
+    let held_bound = |held: &[(usize, Vec<usize>)]| {
+        (0..schema.fields().len())
+            .map(|c| held.iter().map(|(_, b)| b[c]).sum::<usize>())
+            .max()
+            .unwrap_or(0)
+    };
     for (k, (b, push)) in batches.into_iter().enumerate() {
         let held = pushed - emitted;
         let mut n = 0;
@@ -389,18 +400,32 @@ fn coalesce_body((schema, batches, target, biggest): CoalesceCase) -> R {
             expected[c].extend(rows);
         }
         pushed += n;
-        // Indices and pairs can select more rows than `Int16` run ends allow
-        let bound = (0..b.num_columns())
-            .map(|c| match &push {
-                Push::Indices(i) => int16_take_bound(b.column(c).as_ref(), i),
-                Push::Interleaved(pairs) => {
-                    let cols: Vec<&dyn Array> = all.iter().map(|x| x.column(c).as_ref()).collect();
-                    int16_run_end_rows(b.column(c).data_type(), &cols, pairs.iter().copied(), 0)
+        // Indices and pairs can also select more rows than `Int16` run ends
+        // allow. `interleave` of list views either copies the selected rows
+        // or concatenates whole children, so either bound can apply
+        let bounds = (0..b.num_columns())
+            .map(|c| {
+                let col = b.column(c).as_ref();
+                match &push {
+                    Push::Indices(i) => int16_concat_bound(&[col]).max(int16_take_bound(col, i)),
+                    Push::Interleaved(pairs) => {
+                        let cols: Vec<&dyn Array> =
+                            all.iter().map(|x| x.column(c).as_ref()).collect();
+                        let rows = pairs.iter().copied();
+                        int16_concat_bound(&cols).max(int16_run_end_rows(
+                            col.data_type(),
+                            &cols,
+                            rows,
+                            0,
+                        ))
+                    }
+                    _ => int16_concat_bound(&[col]),
                 }
-                _ => 0,
             })
-            .max()
-            .unwrap_or(0);
+            .collect();
+        held_pushes.retain(|&(end, _)| end > emitted);
+        held_pushes.push((pushed, bounds));
+        let bound = held_bound(&held_pushes);
         // A known bug's panic in any column is discarded
         let r = catch_unwind(AssertUnwindSafe(|| match &push {
             Push::Plain => co.push_batch(b),
@@ -476,8 +501,11 @@ fn coalesce_body((schema, batches, target, biggest): CoalesceCase) -> R {
             )));
         }
     }
-    co.finish_buffered_batch()
-        .map_err(|e| fail(format!("finish_buffered_batch: {e}")))?;
+    held_pushes.retain(|&(end, _)| end > emitted);
+    match co.finish_buffered_batch() {
+        Err(e) if run_end_overflow(&e, held_bound(&held_pushes)) => return Ok(()),
+        r => r.map_err(|e| fail(format!("finish_buffered_batch: {e}")))?,
+    }
     while let Some(done) = co.next_completed_batch() {
         out.push(done);
     }

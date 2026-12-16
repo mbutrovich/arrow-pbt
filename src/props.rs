@@ -306,11 +306,15 @@ pub(crate) fn int16_concat_bound(inputs: &[&dyn Array]) -> usize {
 /// output below the bound is a failure, so an off-by-one in the overflow
 /// check fails the property. arrow-rs reports the overflow three ways:
 /// `concat` of run-end encoded arrays, `interleave`, and `MutableArrayData`
-/// for run-end encoded children
+/// for run-end encoded children. `BatchCoalescer` wraps `concat`'s error in
+/// a `ComputeError` that names the column
 pub(crate) fn run_end_overflow(e: &ArrowError, bound: usize) -> bool {
     let overflow = match e {
         ArrowError::RunEndIndexOverflowError => true,
-        ArrowError::ComputeError(m) => m.contains("does not fit run-end type"),
+        ArrowError::ComputeError(m) => {
+            m.contains("does not fit run-end type")
+                || m.contains(&ArrowError::RunEndIndexOverflowError.to_string())
+        }
         ArrowError::InvalidArgumentError(m) => m.contains("run end overflow"),
         _ => false,
     };
