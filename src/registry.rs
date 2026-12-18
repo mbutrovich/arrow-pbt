@@ -79,6 +79,7 @@ pub fn all_properties() -> Vec<Entry> {
         entry("merge", "merge", cases::merge, logic::merge_prop),
         entry("merge_n", "merge_n", cases::merge_n, logic::merge_n_prop),
         entry("nullif", "filter", cases::filter, logic::nullif_prop),
+        entry("minify", "slice", cases::slice, props::minify),
         entry(
             "concat_batches",
             "coalesce",
