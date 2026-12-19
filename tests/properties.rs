@@ -57,6 +57,11 @@ mod arrow_select {
     }
 
     #[test]
+    fn minify() {
+        check("minify");
+    }
+
+    #[test]
     fn take_record_batch() {
         check("take_record_batch");
     }

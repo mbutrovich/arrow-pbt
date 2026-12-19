@@ -665,6 +665,183 @@ pub fn slice((a, offset, len): (ArrayRef, usize, usize)) -> R {
     check_rows(&make_array(data), a.data_type(), expected)
 }
 
+/// `minify` of a slice keeps its rows in buffers that hold only what the rows
+/// reference. The result has offset 0 at every level, an empty value range
+/// in every null row of every byte, list, map, list view and byte view array
+/// it holds, and is its own `minify` without a copy. It needs no more memory
+/// than the slice, plus 64 bytes per allocation for rounding, unless the
+/// slice references one allocation from two places: `minify` may then copy
+/// it once per reference.
+///
+/// Rows hidden under a null struct or fixed-size list row, and the child rows
+/// of a sparse union that no type id selects, keep unspecified values, so
+/// only their validity and layout are checked.
+pub fn minify((a, offset, len): (ArrayRef, usize, usize)) -> R {
+    use arrow_select::minify::minify as kernel;
+    check_in(a.as_ref())?;
+    let s = a.slice(offset, len);
+    let dt = s.data_type();
+    let out = guarded(dt, || kernel(s.as_ref()))?.map_err(|e| fail(format!("minify: {e}")))?;
+    check_rows(&out, dt, &vals(s.as_ref()))?;
+    let data = out.to_data();
+    each_data(&data, "$", &mut |d, at| {
+        let nulls_offset = d.nulls().map_or(0, |n| n.offset());
+        if d.offset() != 0 || nulls_offset != 0 {
+            return Err(format!(
+                "{} at {at} has offset {} and null offset {nulls_offset}",
+                d.data_type(),
+                d.offset()
+            ));
+        }
+        empty_null_rows(d).map_err(|e| format!("{} at {at}: {e}", d.data_type()))
+    })
+    .map_err(|e| fail(format!("minify: {e}")))?;
+    let again = guarded(dt, || kernel(out.as_ref()))?
+        .map_err(|e| fail(format!("minify of minify: {e}")))?;
+    same_buffers(&data, &again.to_data(), "$")
+        .map_err(|e| fail(format!("minify of minify copies: {e}")))?;
+    let before = s.to_data();
+    if !aliased(&before) {
+        let (before, _) = allocated(&before);
+        let (after, allocations) = allocated(&data);
+        if after > before + 64 * allocations {
+            return Err(fail(format!(
+                "minify grows the buffers of the slice from {before} to {after} bytes in {allocations} allocations"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Calls `f` on `d` and on every array below it, with its path from the
+/// top as `$` followed by child indices
+fn each_data(
+    d: &ArrayData,
+    at: &str,
+    f: &mut impl FnMut(&ArrayData, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    f(d, at)?;
+    for (i, c) in d.child_data().iter().enumerate() {
+        each_data(c, &format!("{at}.{i}"), f)?;
+    }
+    Ok(())
+}
+
+/// Every null row of a byte, list, map or list view array has an empty
+/// value range, and every null row of a byte view array an empty view. The
+/// rows of other types have no value range of their own.
+fn empty_null_rows(d: &ArrayData) -> Result<(), String> {
+    let Some(nulls) = d.nulls() else {
+        return Ok(());
+    };
+    // `ArrayData::buffer` starts at the array's offset, as `nulls` does
+    let ranges = |len: &dyn Fn(usize) -> i64| match nulls
+        .iter()
+        .enumerate()
+        .find(|(i, valid)| !valid && len(*i) != 0)
+    {
+        Some((i, _)) => Err(format!(
+            "null row {i} has a value range or view of length {}",
+            len(i)
+        )),
+        None => Ok(()),
+    };
+    match d.data_type() {
+        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(..) => {
+            let o = d.buffer::<i32>(0);
+            ranges(&|i| i64::from(o[i + 1] - o[i]))
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => {
+            let o = d.buffer::<i64>(0);
+            ranges(&|i| o[i + 1] - o[i])
+        }
+        DataType::ListView(_) => {
+            let sizes = d.buffer::<i32>(1);
+            ranges(&|i| i64::from(sizes[i]))
+        }
+        DataType::LargeListView(_) => {
+            let sizes = d.buffer::<i64>(1);
+            ranges(&|i| sizes[i])
+        }
+        // The length is the low 32 bits of a view (Columnar.rst, "Variable-size
+        // Binary View Layout")
+        DataType::Utf8View | DataType::BinaryView => {
+            let views = d.buffer::<u128>(0);
+            ranges(&|i| i64::from(views[i] as u32))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `x` and `y` hold the same buffers, by pointer and length, at every level
+fn same_buffers(x: &ArrayData, y: &ArrayData, at: &str) -> Result<(), String> {
+    let copied = |what: &str| Err(format!("{} at {at}: {what}", x.data_type()));
+    if x.buffers().len() != y.buffers().len() {
+        return copied("the number of buffers differs");
+    }
+    if let Some(i) = (0..x.buffers().len()).find(|&i| !x.buffers()[i].ptr_eq(&y.buffers()[i])) {
+        return copied(&format!("buffer {i} is a copy"));
+    }
+    match (x.nulls(), y.nulls()) {
+        (None, None) => {}
+        (Some(n), Some(m)) if n.buffer().ptr_eq(m.buffer()) => {}
+        _ => return copied("the null buffer is a copy"),
+    }
+    if x.child_data().len() != y.child_data().len() {
+        return copied("the number of children differs");
+    }
+    x.child_data()
+        .iter()
+        .zip(y.child_data())
+        .enumerate()
+        .try_for_each(|(i, (c, d))| same_buffers(c, d, &format!("{at}.{i}")))
+}
+
+/// Every buffer reference below `d`, null buffers included, that owns
+/// memory. An empty `Vec` gives a buffer with no allocation, and all of them
+/// share one dangling pointer
+fn buffer_refs(d: &ArrayData) -> Vec<arrow_buffer::Buffer> {
+    fn visit(d: &ArrayData, refs: &mut Vec<arrow_buffer::Buffer>) {
+        let nulls = d.nulls().map(|n| n.buffer());
+        refs.extend(d.buffers().iter().chain(nulls).cloned());
+        d.child_data().iter().for_each(|c| visit(c, refs));
+    }
+    let mut refs = vec![];
+    visit(d, &mut refs);
+    refs.retain(|b| b.capacity() > 0);
+    refs
+}
+
+/// The bytes of the distinct allocations below `d`, and how many there are.
+/// It tells allocations apart by the start of each reference, so two slices
+/// of one allocation at different starts count twice, on both sides of the
+/// comparison.
+fn allocated(d: &ArrayData) -> (usize, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let bytes = buffer_refs(d)
+        .iter()
+        .filter(|b| seen.insert(b.data_ptr()))
+        .map(|b| b.capacity())
+        .sum();
+    (bytes, seen.len())
+}
+
+/// Two buffer references below `d` start at the same byte or overlap, as in
+/// two struct columns over one array
+fn aliased(d: &ArrayData) -> bool {
+    let mut spans: Vec<(usize, usize)> = buffer_refs(d)
+        .iter()
+        .map(|b| {
+            let start = b.as_ptr() as usize;
+            (start, start + b.len())
+        })
+        .collect();
+    spans.sort_unstable();
+    spans
+        .windows(2)
+        .any(|w| w[0].0 == w[1].0 || w[1].0 < w[0].1)
+}
+
 /// `ArrayData` equality treats a null key and a key pointing at a null value
 /// as different, which the oracle does not, so for those types only check
 /// that "equal" implies equal values
